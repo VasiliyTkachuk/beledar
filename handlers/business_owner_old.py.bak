@@ -1,0 +1,4051 @@
+"""Business owner handlers for creating and managing business."""
+import re
+from aiogram import Router, F
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.fsm.context import FSMContext
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from datetime import datetime, timedelta
+
+from database.models import (
+    BusinessOwner, Business, Service, Subscription, 
+    BusinessStatus, SubscriptionPlan, SubscriptionStatus, ServiceType
+)
+from states import BusinessCreationStates, ServiceManagementStates, BusinessManagementStates
+
+router = Router()
+
+
+# ============= CONSTANTS =============
+
+# Menu button texts that should not be processed by FSM handlers
+MENU_BUTTON_TEXTS = [
+    "🏢 Мой бизнес",
+    "📊 Статистика",
+    "📋 Услуги",
+    "🛒 Товары",
+    "👥 Клиенты",
+    "📅 Записи",
+    "⚙️ Настройки",
+    "💰 Подписка",
+    "❓ Помощь",
+]
+
+
+# ============= HELPER FUNCTIONS =============
+
+async def get_current_business(session: AsyncSession, telegram_id: int, state: FSMContext):
+    """
+    Get current business for owner, using state context if available.
+    Returns (owner, business) tuple or (owner, None) if no business found.
+    """
+    # Get owner
+    result = await session.execute(
+        select(BusinessOwner).where(BusinessOwner.telegram_id == telegram_id)
+    )
+    owner = result.scalar_one_or_none()
+    
+    if not owner:
+        return None, None
+    
+    # Try to get business from state first
+    data = await state.get_data()
+    current_business_id = data.get('current_business_id')
+    
+    if current_business_id:
+        result = await session.execute(
+            select(Business).where(
+                Business.id == current_business_id,
+                Business.owner_id == owner.id,
+                Business.is_active == True
+            )
+        )
+        business = result.scalar_one_or_none()
+        if business:
+            return owner, business
+    
+    # If no business from state, get the most recently created active business
+    result = await session.execute(
+        select(Business).where(
+            Business.owner_id == owner.id,
+            Business.is_active == True
+        ).order_by(Business.created_at.desc())
+    )
+    business = result.scalars().first()
+    
+    # Save to state for future use
+    if business:
+        await state.update_data(current_business_id=business.id)
+    
+    return owner, business
+
+
+def get_create_business_keyboard():
+    """Get keyboard with create business options."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚀 Создать бизнес", callback_data="create_business")],
+        [InlineKeyboardButton(text="ℹ️ Как это работает", callback_data="how_it_works")],
+        [InlineKeyboardButton(text="💰 Тарифы и цены", callback_data="show_pricing")],
+    ])
+
+
+def get_html_help_text():
+    """Get HTML formatting help text."""
+    return """
+📝 <b>Доступная HTML разметка:</b>
+
+<b>📌 Шрифты:</b>
+• <b>Жирный текст</b> - <code>&lt;b&gt;текст&lt;/b&gt;</code>
+• <i>Курсив</i> - <code>&lt;i&gt;текст&lt;/i&gt;</code>
+• <code>Моноширинный</code> - <code>&lt;code&gt;текст&lt;/code&gt;</code>
+• <u>Подчеркнутый</u> - <code>&lt;u&gt;текст&lt;/u&gt;</code>
+• <s>Зачеркнутый</s> - <code>&lt;s&gt;текст&lt;/s&gt;</code>
+
+<b>📋 Списки:</b>
+Используйте символы или эмодзи:
+• Пункт 1
+• Пункт 2
+✅ Пункт 3
+
+<b>🎨 Пример:</b>
+<b>Профессиональная стрижка</b>
+
+Включает:
+✅ Консультация мастера
+✅ Мытье головы
+✅ Стрижка
+✅ Укладка
+
+<i>Длительность: 60 минут</i>
+
+<b>💡 Совет:</b> Используйте эмодзи для красоты! 🎨✨🌟
+""".strip()
+
+
+def format_delivery_time(minutes: int) -> str:
+    """Format delivery time from minutes to readable format."""
+    if minutes == 0:
+        return "не определен"
+    
+    days = minutes // (24 * 60)
+    remaining_minutes = minutes % (24 * 60)
+    hours = remaining_minutes // 60
+    mins = remaining_minutes % 60
+    
+    if days > 0:
+        return f"{days} дней"
+    elif hours > 0 and mins > 0:
+        return f"{hours} ч {mins} мин"
+    elif hours > 0:
+        return f"{hours} ч"
+    else:
+        return f"{mins} мин"
+
+
+# ============= BUSINESS CREATION =============
+
+@router.callback_query(F.data == "create_business")
+async def start_business_creation(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Start business creation flow."""
+    # Get owner
+    result = await session.execute(
+        select(BusinessOwner).where(BusinessOwner.telegram_id == callback.from_user.id)
+    )
+    owner = result.scalar_one_or_none()
+    
+    if not owner:
+        await callback.message.answer(
+            "❌ <b>Ошибка: вы не зарегистрированы</b>\n\n"
+            "Для создания бизнеса необходимо сначала зарегистрироваться.\n"
+            "Отправьте команду /start для регистрации.",
+            reply_markup=get_create_business_keyboard()
+        )
+        await callback.answer()
+        return
+    
+    # Check existing businesses count
+    result = await session.execute(
+        select(Business).where(
+            Business.owner_id == owner.id,
+            Business.is_active == True
+        )
+    )
+    existing_businesses = result.scalars().all()
+    
+    # Check limits based on plan
+    max_businesses = 1  # FREE and BASIC - 1 business
+    
+    if existing_businesses:
+        # Get subscription of first business to check plan
+        result = await session.execute(
+            select(Subscription).where(Subscription.business_id == existing_businesses[0].id)
+        )
+        subscription = result.scalar_one_or_none()
+        
+        if subscription and subscription.plan == SubscriptionPlan.PREMIUM:
+            max_businesses = 10  # PREMIUM - up to 10 businesses
+    
+    if len(existing_businesses) >= max_businesses:
+        if max_businesses == 1:
+            text = (
+                "⚠️ <b>Лимит бизнесов достигнут</b>\n\n"
+                "На тарифе FREE/BASIC можно создать только 1 бизнес.\n\n"
+                "💎 Улучшите тариф до PREMIUM, чтобы создавать до 10 бизнесов!"
+            )
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="⬆️ Улучшить до PREMIUM", callback_data="upgrade_to_PREMIUM")],
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_welcome")],
+            ])
+        else:
+            text = (
+                f"⚠️ <b>Лимит бизнесов достигнут</b>\n\n"
+                f"На тарифе PREMIUM можно создать до {max_businesses} бизнесов.\n"
+                f"У вас уже {len(existing_businesses)} бизнесов."
+            )
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_welcome")],
+            ])
+        
+        await callback.message.edit_text(text, reply_markup=keyboard)
+        await callback.answer()
+        return
+    
+    # Show creation method selection
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✨ Создать с нуля", callback_data="create_from_scratch")],
+        [InlineKeyboardButton(text="🎨 Создать из шаблона", callback_data="create_from_template")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_welcome")],
+    ])
+    
+    await callback.message.edit_text(
+        "🎨 <b>Создание бизнеса</b>\n\n"
+        "Выберите способ создания:\n\n"
+        "✨ <b>Создать с нуля</b>\n"
+        "Начните с пустого бизнеса и настройте все самостоятельно.\n\n"
+        "🎨 <b>Создать из шаблона</b>\n"
+        "Используйте готовый шаблон с настроенными услугами для вашей сферы.",
+        reply_markup=keyboard
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "create_from_scratch")
+async def create_from_scratch(callback: CallbackQuery, state: FSMContext):
+    """Start creating business from scratch."""
+    await state.update_data(template="blank")
+    await state.set_state(BusinessCreationStates.choosing_emoji)
+    
+    # Emoji options grouped by categories
+    emoji_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="👩🏻‍🔬", callback_data="emoji_👩🏻‍🔬"),
+            InlineKeyboardButton(text="⚗️", callback_data="emoji_⚗️"),
+            InlineKeyboardButton(text="🧪", callback_data="emoji_🧪"),
+            InlineKeyboardButton(text="🥼", callback_data="emoji_🥼"),
+        ],
+        [
+            InlineKeyboardButton(text="⚛", callback_data="emoji_⚛"),
+            InlineKeyboardButton(text="🔬", callback_data="emoji_🔬"),
+            InlineKeyboardButton(text="🧬", callback_data="emoji_🧬"),
+            InlineKeyboardButton(text="🦠", callback_data="emoji_🦠"),
+        ],
+        [
+            InlineKeyboardButton(text="🚀", callback_data="emoji_🚀"),
+            InlineKeyboardButton(text="🪐", callback_data="emoji_🪐"),
+            InlineKeyboardButton(text="🌕", callback_data="emoji_🌕"),
+            InlineKeyboardButton(text="☄️", callback_data="emoji_☄️"),
+        ],
+        [
+            InlineKeyboardButton(text="🛸", callback_data="emoji_🛸"),
+            InlineKeyboardButton(text="📜", callback_data="emoji_📜"),
+            InlineKeyboardButton(text="⌛", callback_data="emoji_⌛"),
+            InlineKeyboardButton(text="🏛️", callback_data="emoji_🏛️"),
+        ],
+        [
+            InlineKeyboardButton(text="🏺", callback_data="emoji_🏺"),
+            InlineKeyboardButton(text="🌻", callback_data="emoji_🌻"),
+            InlineKeyboardButton(text="🛺", callback_data="emoji_🛺"),
+            InlineKeyboardButton(text="🌙", callback_data="emoji_🌙"),
+        ],
+        [
+            InlineKeyboardButton(text="📷", callback_data="emoji_📷"),
+            InlineKeyboardButton(text="🚛", callback_data="emoji_🚛"),
+            InlineKeyboardButton(text="✨", callback_data="emoji_✨"),
+            InlineKeyboardButton(text="💼", callback_data="emoji_💼"),
+        ],
+        [InlineKeyboardButton(text="⏭️ Без эмодзи", callback_data="emoji_none")],
+    ])
+    
+    await callback.message.edit_text(
+        "✨ <b>Создание с нуля</b>\n\n"
+        "📝 <b>Шаг 1/5: Выберите эмодзи для названия</b>\n\n"
+        "Эмодзи будет отображаться рядом с названием вашего бизнеса.\n\n"
+        "💡 Выберите из предложенных или введите свой эмодзи в сообщении.\n"
+        "Можно также пропустить этот шаг.",
+        reply_markup=emoji_keyboard
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("emoji_"))
+async def choose_emoji(callback: CallbackQuery, state: FSMContext):
+    """Handle emoji selection."""
+    emoji = callback.data.replace("emoji_", "")
+    
+    if emoji == "none":
+        await state.update_data(selected_emoji="")
+    else:
+        await state.update_data(selected_emoji=emoji + " ")
+    
+    await state.set_state(BusinessCreationStates.entering_name)
+    
+    await callback.message.edit_text(
+        "📝 <b>Шаг 2/5: Название бизнеса</b>\n\n"
+        f"{'Выбранный эмодзи: ' + emoji if emoji != 'none' else 'Без эмодзи'}\n\n"
+        "Введите название вашего бизнеса:\n"
+        "Например: Салон красоты \"Elegance\""
+    )
+    await callback.answer()
+
+
+@router.message(BusinessCreationStates.choosing_emoji)
+async def receive_custom_emoji(message: Message, state: FSMContext):
+    """Handle custom emoji input from user."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    text = message.text.strip() if message.text else ""
+    
+    # Check if message contains at least one emoji
+    import emoji
+    if not text or not any(char in emoji.EMOJI_DATA for char in text):
+        await message.answer(
+            "❌ Пожалуйста, отправьте эмодзи или выберите из предложенных кнопок выше.\n"
+            "Для пропуска нажмите кнопку \"⏭️ Без эмодзи\"."
+        )
+        return
+    
+    # Extract only emojis from the text
+    user_emoji = ''.join(char for char in text if char in emoji.EMOJI_DATA)
+    
+    # Limit to first emoji if multiple were sent
+    if len(user_emoji) > 2:  # Some emojis can be 2 chars
+        # Take first emoji character(s)
+        user_emoji = user_emoji[0]
+        if len(text) > 1 and text[1] in emoji.EMOJI_DATA:
+            user_emoji = text[0:2]
+    
+    await state.update_data(selected_emoji=user_emoji + " ")
+    await state.set_state(BusinessCreationStates.entering_name)
+    
+    await message.answer(
+        f"📝 <b>Шаг 2/5: Название бизнеса</b>\n\n"
+        f"Выбранный эмодзи: {user_emoji}\n\n"
+        "Введите название вашего бизнеса:\n"
+        "Например: Салон красоты \"Elegance\""
+    )
+
+
+@router.callback_query(F.data == "create_from_template")
+async def create_from_template(callback: CallbackQuery, state: FSMContext):
+    """Show template selection."""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💇 Салон красоты", callback_data="template_beauty")],
+        [InlineKeyboardButton(text="🏋️ Фитнес-клуб", callback_data="template_fitness")],
+        [InlineKeyboardButton(text="☕️ Кафе/Ресторан", callback_data="template_cafe")],
+        [InlineKeyboardButton(text="🚗 Автосервис", callback_data="template_auto")],
+        [InlineKeyboardButton(text="🏥 Медицинский центр", callback_data="template_medical")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="create_business")],
+    ])
+    
+    await callback.message.edit_text(
+        "🎨 <b>Выберите шаблон для вашего бизнеса</b>\n\n"
+        "Каждый шаблон содержит готовые услуги и настройки.\n"
+        "Вы сможете изменить их позже.\n\n"
+        "Выберите шаблон, который подходит вашему бизнесу:",
+        reply_markup=keyboard
+    )
+    await state.set_state(BusinessCreationStates.choosing_template)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("template_"), BusinessCreationStates.choosing_template)
+async def choose_template(callback: CallbackQuery, state: FSMContext):
+    """Handle template selection."""
+    template = callback.data.replace("template_", "")
+    await state.update_data(template=template)
+    await state.set_state(BusinessCreationStates.entering_name)
+    
+    template_names = {
+        "beauty": "💇 Салон красоты",
+        "fitness": "🏋️ Фитнес-клуб",
+        "cafe": "☕️ Кафе/Ресторан",
+        "auto": "🚗 Автосервис",
+        "medical": "🏥 Медицинский центр",
+        "blank": "✨ Пустой шаблон"
+    }
+    
+    await callback.message.edit_text(
+        f"✅ Выбран шаблон: {template_names.get(template, 'Пустой')}\n\n"
+        "📝 <b>Шаг 1/4: Название бизнеса</b>\n\n"
+        "Введите название вашего бизнеса:\n"
+        "Например: Салон красоты \"Elegance\""
+    )
+    await callback.answer()
+
+
+@router.message(BusinessCreationStates.entering_name)
+async def receive_business_name(message: Message, state: FSMContext):
+    """Receive business name."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    name = message.text.strip()
+    
+    if len(name) < 3:
+        await message.answer("❌ Название должно быть не менее 3 символов. Попробуйте еще раз:")
+        return
+    
+    if len(name) > 100:
+        await message.answer("❌ Название слишком длинное (макс. 100 символов). Попробуйте еще раз:")
+        return
+    
+    # Add emoji if selected
+    data = await state.get_data()
+    emoji = data.get('selected_emoji', '')
+    full_name = f"{emoji}{name}"
+    
+    # Generate unique slug with timestamp
+    import time
+    slug_base = re.sub(r'[^a-z0-9]+', '_', name.lower())[:40]
+    timestamp = int(time.time())
+    slug = f"{slug_base}_{message.from_user.id}_{timestamp}"[:100]
+    
+    await state.update_data(name=full_name, slug=slug)
+    await state.set_state(BusinessCreationStates.entering_description)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📖 Шпаргалка по HTML", callback_data="html_help_business")],
+        [InlineKeyboardButton(text="⏭️ Пропустить", callback_data="skip_business_description")],
+    ])
+    
+    await message.answer(
+        f"✅ Отлично! <b>{name}</b>\n\n"
+        "📝 <b>Шаг 3/5: Описание</b>\n\n"
+        "Опишите ваш бизнес кратко (1-3 предложения).\n"
+        "Это увидят ваши клиенты при входе.\n\n"
+        "💡 <b>Можно использовать HTML разметку:</b>\n"
+        "• <code>&lt;b&gt;жирный&lt;/b&gt;</code> - <b>жирный</b>\n"
+        "• <code>&lt;i&gt;курсив&lt;/i&gt;</code> - <i>курсив</i>\n"
+        "• <code>&lt;u&gt;подчеркнутый&lt;/u&gt;</code> - <u>подчеркнутый</u>\n"
+        "• Эмодзи для списков: ✅ • ▪️ ➤ 📋\n\n"
+        "Нажмите на кнопку ниже для полной шпаргалки 👇",
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data == "html_help_business")
+async def show_html_help_business(callback: CallbackQuery):
+    """Show HTML formatting help for business description."""
+    await callback.message.answer(get_html_help_text())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "skip_business_description")
+async def skip_business_description_callback(callback: CallbackQuery, state: FSMContext):
+    """Skip description via callback."""
+    await state.update_data(description=None, uploaded_photos=[])
+    await state.set_state(BusinessCreationStates.uploading_images)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏭️ Пропустить", callback_data="skip_images")],
+    ])
+    
+    await callback.message.answer(
+        "⏭️ Описание пропущено\n\n"
+        "📸 <b>Шаг 4/5: Фотографии (опционально)</b>\n\n"
+        "Загрузите до 4 фотографий вашего бизнеса.\n"
+        "Они будут показаны клиентам при входе.\n\n"
+        "💡 <b>Совет:</b> Используйте качественные фото интерьера, работ или продуктов.\n\n"
+        "Отправьте фото или нажмите 'Пропустить'",
+        reply_markup=keyboard
+    )
+    await callback.answer()
+
+
+@router.message(BusinessCreationStates.entering_description, F.text == "/skip")
+async def skip_description(message: Message, state: FSMContext):
+    """Skip description."""
+    await state.update_data(description=None)
+    await ask_phone(message, state)
+
+
+@router.message(BusinessCreationStates.entering_description)
+async def receive_description(message: Message, state: FSMContext):
+    """Receive business description."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    description = message.text.strip()
+    
+    if len(description) > 1500:
+        await message.answer("❌ Описание слишком длинное (макс. 1500 символов). Попробуйте еще раз:")
+        return
+    
+    await state.update_data(description=description, uploaded_photos=[])
+    await state.set_state(BusinessCreationStates.uploading_images)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏭️ Пропустить", callback_data="skip_images")],
+    ])
+    
+    sent_msg = await message.answer(
+        "✅ Описание сохранено!\n\n"
+        "📸 <b>Шаг 4/5: Фотографии (опционально)</b>\n\n"
+        "Загрузите до 4 фотографий вашего бизнеса.\n"
+        "Они будут показаны клиентам при входе.\n\n"
+        "💡 <b>Совет:</b> Используйте качественные фото интерьера, работ или продуктов.\n\n"
+        "Отправьте фото или нажмите 'Пропустить'",
+        reply_markup=keyboard
+    )
+    
+    # Save message ID to update keyboard later
+    await state.update_data(photo_step_message_id=sent_msg.message_id)
+
+
+@router.callback_query(F.data == "skip_images")
+async def skip_images(callback: CallbackQuery, state: FSMContext):
+    """Skip image upload."""
+    await state.update_data(uploaded_photos=[])
+    await callback.message.answer("⏭️ Фотографии пропущены")
+    await ask_phone(callback.message, state)
+    await callback.answer()
+
+
+@router.message(BusinessCreationStates.uploading_images, F.photo)
+async def receive_photo(message: Message, state: FSMContext):
+    """Receive photo upload."""
+    data = await state.get_data()
+    photos = data.get('uploaded_photos', [])
+    photo_step_message_id = data.get('photo_step_message_id')
+    editing_business_photos = data.get('editing_business_photos', False)
+    
+    if len(photos) >= 4:
+        button_text = "Готово" if editing_business_photos else "Далее"
+        await message.answer(f"❌ Максимум 4 фотографии. Нажмите '{button_text}' для продолжения.")
+        return
+    
+    # Get the largest photo (best quality)
+    photo = message.photo[-1]
+    photos.append(photo.file_id)
+    
+    await state.update_data(uploaded_photos=photos)
+    
+    # Update keyboard with new photo count
+    if editing_business_photos:
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"✅ Готово ({len(photos)}/4)", callback_data="finish_adding_photos")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="business_settings")],
+        ])
+    else:
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"✅ Далее ({len(photos)}/4)", callback_data="finish_images")],
+            [InlineKeyboardButton(text="⏭️ Пропустить", callback_data="skip_images")],
+        ])
+    
+    # Update the original message keyboard only
+    if photo_step_message_id:
+        try:
+            await message.bot.edit_message_reply_markup(
+                chat_id=message.chat.id,
+                message_id=photo_step_message_id,
+                reply_markup=keyboard
+            )
+        except Exception:
+            # If edit fails, just continue silently
+            pass
+
+
+@router.callback_query(F.data == "finish_images")
+async def finish_images(callback: CallbackQuery, state: FSMContext):
+    """Finish image upload and continue."""
+    data = await state.get_data()
+    photos = data.get('uploaded_photos', [])
+    
+    # Show single message with photo count and immediately go to next step
+    if photos:
+        # Delete the keyboard from the original message
+        photo_step_message_id = data.get('photo_step_message_id')
+        if photo_step_message_id:
+            try:
+                await callback.bot.edit_message_reply_markup(
+                    chat_id=callback.message.chat.id,
+                    message_id=photo_step_message_id,
+                    reply_markup=None
+                )
+            except Exception:
+                pass
+        
+        await callback.message.answer(f"✅ Загружено фото: {len(photos)}/4")
+    
+    await ask_phone(callback.message, state)
+    await callback.answer()
+
+
+@router.message(BusinessCreationStates.uploading_images)
+async def handle_non_photo(message: Message):
+    """Handle non-photo messages during image upload."""
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await message.answer("❌ Сначала завершите загрузку фотографий или нажмите 'Пропустить'")
+        return
+    
+    await message.answer("❌ Пожалуйста, отправьте фотографию или нажмите 'Пропустить'")
+
+
+def validate_and_format_phone(phone: str) -> tuple[bool, str]:
+    """Validate and format phone number.
+    
+    Returns:
+        tuple[bool, str]: (is_valid, formatted_phone or error_message)
+    """
+    import re
+    
+    # Remove all non-digit characters except +
+    cleaned = re.sub(r'[^\d+]', '', phone)
+    
+    # Check if starts with +
+    if cleaned.startswith('+'):
+        digits = cleaned[1:]
+        country_code = '+'
+    else:
+        # Assume Russian number if no +
+        if cleaned.startswith('8') and len(cleaned) == 11:
+            # Convert 8 to +7
+            digits = '7' + cleaned[1:]
+            country_code = '+'
+        elif cleaned.startswith('7') and len(cleaned) == 11:
+            digits = cleaned
+            country_code = '+'
+        else:
+            digits = cleaned
+            country_code = '+'
+    
+    # Validate length (should be 10-15 digits for international)
+    if len(digits) < 10 or len(digits) > 15:
+        return False, "Номер телефона должен содержать от 10 до 15 цифр"
+    
+    # Format based on length
+    if len(digits) == 11 and digits.startswith('7'):
+        # Russian format: +7 (XXX) XXX-XX-XX
+        formatted = f"+7 ({digits[1:4]}) {digits[4:7]}-{digits[7:9]}-{digits[9:11]}"
+    elif len(digits) == 10:
+        # Assume Russian without country code: +7 (XXX) XXX-XX-XX
+        formatted = f"+7 ({digits[0:3]}) {digits[3:6]}-{digits[6:8]}-{digits[8:10]}"
+    else:
+        # International format: +XXX XXXXXXXXX
+        formatted = f"{country_code}{digits}"
+    
+    return True, formatted
+
+
+async def ask_phone(message: Message, state: FSMContext):
+    """Ask for phone number."""
+    await state.set_state(BusinessCreationStates.entering_phone)
+    await message.answer(
+        "📝 <b>Шаг 5/5: Контактный телефон</b>\n\n"
+        "Введите контактный телефон для связи с клиентами:\n\n"
+        "📱 <b>Примеры формата:</b>\n"
+        "• +7 (999) 123-45-67\n"
+        "• 8 999 123 45 67\n"
+        "• 79991234567\n"
+        "• +1 234 567 8900\n\n"
+        "Или отправьте /skip чтобы пропустить."
+    )
+
+
+@router.message(BusinessCreationStates.entering_phone, F.text == "/skip")
+async def skip_phone(message: Message, state: FSMContext, session: AsyncSession):
+    """Skip phone."""
+    await state.update_data(phone=None)
+    # Call the same logic as receive_phone
+    await receive_phone(message, state, session)
+
+
+@router.message(BusinessCreationStates.entering_phone)
+async def receive_phone(message: Message, state: FSMContext, session: AsyncSession):
+    """Receive phone number."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    # Get phone from message if not /skip
+    if message.text.strip() != "/skip":
+        phone = message.text.strip()
+        
+        # Validate phone
+        is_valid, result = validate_and_format_phone(phone)
+        
+        if not is_valid:
+            await message.answer(
+                f"❌ <b>Неверный формат телефона</b>\n\n"
+                f"Ошибка: {result}\n\n"
+                "📱 <b>Примеры правильного формата:</b>\n"
+                "• +7 (999) 123-45-67\n"
+                "• 8 999 123 45 67\n"
+                "• 79991234567\n"
+                "• +1 234 567 8900\n\n"
+                "Попробуйте еще раз или отправьте /skip чтобы пропустить."
+            )
+            return
+        
+        # Save formatted phone
+        formatted_phone = result
+        await state.update_data(phone=formatted_phone)
+        
+        # Show confirmation
+        await message.answer(
+            f"✅ Телефон сохранен: <code>{formatted_phone}</code>"
+        )
+    
+    # Check if this is first business or not
+    result = await session.execute(
+        select(BusinessOwner).where(BusinessOwner.telegram_id == message.from_user.id)
+    )
+    owner = result.scalar_one_or_none()
+    
+    if owner:
+        result = await session.execute(
+            select(Business).where(
+                Business.owner_id == owner.id,
+                Business.is_active == True
+            )
+        )
+        existing_businesses = result.scalars().all()
+        
+        # If there are existing businesses, use PREMIUM plan automatically
+        if existing_businesses:
+            # Get subscription of first business to verify PREMIUM
+            result = await session.execute(
+                select(Subscription).where(Subscription.business_id == existing_businesses[0].id)
+            )
+            subscription = result.scalar_one_or_none()
+            
+            if subscription and subscription.plan == SubscriptionPlan.PREMIUM:
+                # Create business automatically with PREMIUM
+                await state.update_data(plan="PREMIUM")
+                
+                # Create a callback-like object to call the creation function
+                data = await state.get_data()
+                
+                # Create business
+                # Prepare images data
+                photos = data.get('uploaded_photos', [])
+                images_data = {'photo_ids': photos} if photos else None
+                
+                business = Business(
+                    owner_id=owner.id,
+                    name=data['name'],
+                    slug=data['slug'],
+                    description=data.get('description'),
+                    phone=data.get('phone'),
+                    category=data.get('template', 'other'),
+                    images=images_data,
+                    status=BusinessStatus.ACTIVE,
+                    is_active=True
+                )
+                session.add(business)
+                await session.flush()
+                
+                # Create subscription with PREMIUM
+                trial_days = 0  # No trial for additional businesses
+                new_subscription = Subscription(
+                    business_id=business.id,
+                    plan=SubscriptionPlan.PREMIUM,
+                    status=SubscriptionStatus.ACTIVE,
+                    amount=1999.0,
+                    trial_end=None,
+                    current_period_end=datetime.utcnow() + timedelta(days=30)
+                )
+                session.add(new_subscription)
+                
+                # Add template services
+                if data.get('template') == 'beauty':
+                    services = [
+                        Service(business_id=business.id, name="Стрижка женская", duration=60, price=1500, sort_order=1),
+                        Service(business_id=business.id, name="Стрижка мужская", duration=30, price=800, sort_order=2),
+                        Service(business_id=business.id, name="Окрашивание", duration=120, price=3000, sort_order=3),
+                        Service(business_id=business.id, name="Маникюр", duration=90, price=1200, sort_order=4),
+                    ]
+                    for service in services:
+                        session.add(service)
+                elif data.get('template') == 'fitness':
+                    services = [
+                        Service(business_id=business.id, name="Персональная тренировка", duration=60, price=2000, sort_order=1),
+                        Service(business_id=business.id, name="Групповое занятие", duration=60, price=800, sort_order=2),
+                    ]
+                    for service in services:
+                        session.add(service)
+                
+                await session.commit()
+                await state.clear()
+                
+                # Set as current business
+                await state.update_data(current_business_id=business.id)
+                
+                # Generate links
+                bot_username = (await message.bot.me()).username
+                https_link = f"https://t.me/{bot_username}?start=biz_{business.slug}"
+                
+                text = (
+                    "🎉 <b>Новый бизнес создан!</b>\n\n"
+                    f"<b>Название:</b> {business.name}\n"
+                    f"<b>Тариф:</b> PREMIUM (общий для всех бизнесов)\n\n"
+                    "🔗 <b>Ссылка для клиентов:</b>\n"
+                    f"<code>{https_link}</code>\n\n"
+                    "✨ Бизнес готов к работе!\n\n"
+                    "<b>Что дальше?</b>\n"
+                    "1️⃣ Настройте услуги\n"
+                    "2️⃣ Поделитесь ссылкой с клиентами"
+                )
+                
+                keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="📤 Поделиться ссылкой", callback_data="share_link")],
+                    [InlineKeyboardButton(text="🏢 Перейти к управлению", callback_data="goto_dashboard")],
+                    [InlineKeyboardButton(text="📋 Все мои бизнесы", callback_data="my_businesses")],
+                ])
+                
+                await message.answer(text, reply_markup=keyboard)
+                return
+    
+    # First business - show plan selection
+    await choose_plan(message, state)
+
+
+async def choose_plan(message: Message, state: FSMContext):
+    """Ask to choose subscription plan."""
+    await state.set_state(BusinessCreationStates.choosing_plan)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🆓 FREE - Бесплатно", callback_data="plan_FREE")],
+        [InlineKeyboardButton(text="⭐️ BASIC - 999₽/мес (14 дней бесплатно)", callback_data="plan_BASIC")],
+        [InlineKeyboardButton(text="💎 PREMIUM - 1999₽/мес (14 дней бесплатно)", callback_data="plan_PREMIUM")],
+    ])
+    
+    await message.answer(
+        "✅ <b>Информация собрана!</b>\n\n"
+        "💎 <b>Выбор тарифа</b>\n\n"
+        "🆓 <b>FREE</b>\n"
+        "• 3 услуги\n"
+        "• 20 записей/месяц\n\n"
+        "⭐️ <b>BASIC (999₽/мес)</b>\n"
+        "• 20 услуг\n"
+        "• Неограниченные записи\n"
+        "• Аналитика\n\n"
+        "💎 <b>PREMIUM (1999₽/мес)</b>\n"
+        "• Все из BASIC\n"
+        "• Интернет-магазин\n"
+        "• CRM + AI\n"
+        "• До 10 бизнесов\n\n"
+        "Выберите тариф:",
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data.startswith("plan_"))
+async def confirm_business_creation(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Confirm and create business."""
+
+    # Check if we're in the right state
+    current_state = await state.get_state()
+    if current_state != BusinessCreationStates.choosing_plan:
+        # Set state if not set
+        await state.set_state(BusinessCreationStates.choosing_plan)
+    
+    plan = callback.data.replace("plan_", "")
+    await state.update_data(plan=plan)
+    
+    data = await state.get_data()
+        
+        # Validate required data
+    if 'name' not in data:
+        await callback.answer("❌ Ошибка: название не найдено", show_alert=True)
+        await state.clear()
+        return
+    
+    # Get owner
+    result = await session.execute(
+        select(BusinessOwner).where(BusinessOwner.telegram_id == callback.from_user.id)
+    )
+    owner = result.scalar_one_or_none()
+            
+    if not owner:
+        await callback.answer("❌ Ошибка: владелец не найден", show_alert=True)
+        return
+    
+    # Create business
+    # Prepare images data
+    photos = data.get('uploaded_photos', [])
+    images_data = {'photo_ids': photos} if photos else None
+    
+    business = Business(
+        owner_id=owner.id,
+        name=data['name'],
+        slug=data['slug'],
+        description=data.get('description'),
+        phone=data.get('phone'),
+        category=data.get('template', 'other'),
+        images=images_data,
+        status=BusinessStatus.ACTIVE,
+        is_active=True
+    )
+    session.add(business)
+    await session.flush()
+    
+    # Create subscription
+    trial_days = 14 if plan != "FREE" else 0
+    subscription = Subscription(
+        business_id=business.id,
+        plan=SubscriptionPlan[plan],
+        status=SubscriptionStatus.TRIAL if trial_days > 0 else SubscriptionStatus.ACTIVE,
+            amount=0.0 if plan == "FREE" else (999.0 if plan == "BASIC" else 1999.0),
+        trial_end=datetime.utcnow() + timedelta(days=trial_days) if trial_days > 0 else None,
+        current_period_end=datetime.utcnow() + timedelta(days=30)
+    )
+    session.add(subscription)
+    
+    # Add template services
+    if data.get('template') == 'beauty':
+        services = [
+            Service(business_id=business.id, name="Стрижка женская", duration=60, price=1500, sort_order=1),
+            Service(business_id=business.id, name="Стрижка мужская", duration=30, price=800, sort_order=2),
+            Service(business_id=business.id, name="Окрашивание", duration=120, price=3000, sort_order=3),
+            Service(business_id=business.id, name="Маникюр", duration=90, price=1200, sort_order=4),
+        ]
+        for service in services:
+            session.add(service)
+    elif data.get('template') == 'fitness':
+        services = [
+            Service(business_id=business.id, name="Персональная тренировка", duration=60, price=2000, sort_order=1),
+            Service(business_id=business.id, name="Групповое занятие", duration=60, price=800, sort_order=2),
+        ]
+        for service in services:
+            session.add(service)
+    
+    await session.commit()
+    
+        # Generate links
+    bot_username = (await callback.message.bot.me()).username
+    https_link = f"https://t.me/{bot_username}?start=biz_{business.slug}"
+    tg_link = f"tg://resolve?domain={bot_username}&start=biz_{business.slug}"
+    
+    # Save current business ID to state before clearing
+    await state.update_data(current_business_id=business.id)
+    await state.clear()
+    # Restore business ID after clear
+    await state.update_data(current_business_id=business.id)
+    
+    text = (
+        "🎉 <b>Поздравляем! Ваш бизнес создан!</b>\n\n"
+        f"<b>Название:</b> {business.name}\n"
+        f"<b>Тариф:</b> {plan}\n"
+    )
+    
+    if trial_days > 0:
+        text += f"<b>Пробный период:</b> {trial_days} дней\n\n"
+    
+    text += (
+            "🔗 <b>Ссылки для ваших клиентов:</b>\n\n"
+            "📱 Универсальная (работает везде):\n"
+            f"<code>{https_link}</code>\n\n"
+            "💬 Для приложения Telegram:\n"
+            f"<code>{tg_link}</code>\n\n"
+            "✨ При клике на ссылку с телефона автоматически откроется приложение Telegram!\n\n"
+            "<b>Что дальше?</b>\n"
+        "1️⃣ Настройте услуги (📋 Услуги)\n"
+        "2️⃣ Настройте рабочее время (⚙️ Настройки)\n"
+            "3️⃣ Поделитесь ссылкой с клиентами (📤 Поделиться)"
+    )
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📤 Поделиться ссылкой", callback_data="share_link")],
+        [InlineKeyboardButton(text="🏢 Перейти к управлению", callback_data="goto_dashboard")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer("✅ Бизнес создан!")
+
+
+
+# ============= BUSINESS DASHBOARD =============
+
+@router.callback_query(F.data == "goto_dashboard")
+@router.message(F.text == "🏢 Мой бизнес")
+@router.message(F.text == "⚙️ Настройки")
+async def show_business_dashboard(update, state: FSMContext, session: AsyncSession):
+    """Show business dashboard."""
+    await state.clear()  # Clear any active FSM state
+    
+    if isinstance(update, CallbackQuery):
+        message = update.message
+        telegram_id = update.from_user.id
+    else:
+        message = update
+        telegram_id = update.from_user.id
+    
+    # Get owner and businesses
+    result = await session.execute(
+        select(BusinessOwner).where(BusinessOwner.telegram_id == telegram_id)
+    )
+    owner = result.scalar_one_or_none()
+    
+    if not owner:
+        await message.answer("❌ Ошибка: владелец не найден")
+        return
+    
+    result = await session.execute(
+        select(Business).where(
+            Business.owner_id == owner.id,
+            Business.is_active == True
+        )
+    )
+    businesses = result.scalars().all()
+    
+    # If multiple businesses, show selection
+    if len(businesses) > 1:
+        # Get current business from state or use first
+        data = await state.get_data()
+        current_business_id = data.get('current_business_id')
+        
+        if current_business_id:
+            business = next((b for b in businesses if b.id == current_business_id), businesses[0])
+        else:
+            business = businesses[0]
+            await state.update_data(current_business_id=business.id)
+    elif len(businesses) == 1:
+        business = businesses[0]
+        await state.update_data(current_business_id=business.id)
+    else:
+        business = None
+    
+    if not business:
+        await message.answer(
+            "❌ <b>У вас еще нет бизнеса</b>\n\n"
+            "Создайте свой первый бизнес, чтобы начать принимать записи клиентов!",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    # Get stats
+    from sqlalchemy import func
+    from database.models import Service, EndUser, Appointment
+    
+    services_count = await session.scalar(
+        select(func.count(Service.id)).where(Service.business_id == business.id)
+    )
+    clients_count = await session.scalar(
+        select(func.count(EndUser.id)).where(EndUser.business_id == business.id)
+    )
+    appointments_count = await session.scalar(
+        select(func.count(Appointment.id)).where(Appointment.business_id == business.id)
+    )
+    
+    # Get subscription
+    result = await session.execute(
+        select(Subscription).where(Subscription.business_id == business.id)
+    )
+    subscription = result.scalar_one_or_none()
+    
+    bot_username = (await message.bot.me()).username
+    https_link = f"https://t.me/{bot_username}?start=biz_{business.slug}"
+    tg_link = f"tg://resolve?domain={bot_username}&start=biz_{business.slug}"
+    
+    status_emoji = {
+        BusinessStatus.SETUP: "⚙️",
+        BusinessStatus.ACTIVE: "✅",
+        BusinessStatus.SUSPENDED: "⏸",
+    }
+    
+    text = (
+        f"🏢 <b>{business.name}</b>\n\n"
+        f"<b>Статус:</b> {status_emoji.get(business.status, '•')} {business.status.value}\n"
+        f"<b>Тариф:</b> {subscription.plan.value if subscription else 'FREE'}\n\n"
+        f"📊 <b>Статистика:</b>\n"
+        f"📋 Услуг: {services_count}\n"
+        f"👥 Клиентов: {clients_count}\n"
+        f"📅 Записей: {appointments_count}\n\n"
+        f"🔗 <b>Ссылки для клиентов:</b>\n"
+        f"Веб/универсальная:\n<code>{https_link}</code>\n\n"
+        f"Для приложения Telegram:\n<code>{tg_link}</code>"
+    )
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📤 Поделиться ссылкой", callback_data="share_link")],
+        [InlineKeyboardButton(text="📋 Управление услугами", callback_data="manage_services")],
+        [InlineKeyboardButton(text="👥 Клиенты", callback_data="view_clients")],
+        [InlineKeyboardButton(text="📅 Записи", callback_data="view_appointments")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="business_settings")],
+    ])
+    
+    # Add business management buttons if multiple businesses
+    if len(businesses) > 1:
+        keyboard.inline_keyboard.append([
+            InlineKeyboardButton(text="🔄 Переключить бизнес", callback_data="switch_business")
+        ])
+    
+    # Add business list button
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton(text="📋 Мои бизнесы", callback_data="my_businesses")
+    ])
+    
+    if isinstance(update, CallbackQuery):
+        await message.edit_text(text, reply_markup=keyboard)
+        await update.answer()
+    else:
+        await message.answer(text, reply_markup=keyboard)
+
+
+# ============= SERVICE MANAGEMENT =============
+
+@router.callback_query(F.data == "manage_services")
+async def manage_services(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show services management."""
+    await state.clear()  # Clear any active FSM state
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get services
+    result = await session.execute(
+        select(Service).where(Service.business_id == business.id).order_by(Service.sort_order)
+    )
+    services = result.scalars().all()
+    
+    text = f"📋 <b>Услуги: {business.name}</b>\n\n"
+    
+    keyboard = []
+    for service in services:
+        active = "✅" if service.is_active else "❌"
+        keyboard.append([
+            InlineKeyboardButton(
+                text=f"{active} {service.name} - {service.price}₽",
+                callback_data=f"edit_service_{service.id}"
+            )
+        ])
+    
+    keyboard.append([InlineKeyboardButton(text="➕ Добавить услугу", callback_data="add_service")])
+    keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="goto_dashboard")])
+    
+    if not services:
+        text += "У вас пока нет услуг.\nДобавьте первую услугу!"
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await callback.answer()
+
+
+@router.callback_query(F.data == "add_service")
+async def add_service(callback: CallbackQuery, state: FSMContext):
+    """Start adding a service - choose type first."""
+    await state.set_state(ServiceManagementStates.choosing_service_type)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏰ По расписанию", callback_data="service_type_scheduled")],
+        [InlineKeyboardButton(text="📝 По заявке", callback_data="service_type_on_demand")],
+        [InlineKeyboardButton(text="⚡ Мгновенная", callback_data="service_type_instant")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="manage_services")],
+    ])
+    
+    text = (
+        "➕ <b>Добавление услуги</b>\n\n"
+        "Шаг 1/5: Выберите тип услуги:\n\n"
+        "⏰ <b>По расписанию</b>\n"
+        "Клиент выбирает дату и время записи.\n"
+        "Для: салоны, массаж, тренировки, консультации.\n\n"
+        "📝 <b>По заявке</b>\n"
+        "Клиент оставляет заявку, вы отвечаете когда удобно.\n"
+        "Для: изготовление под заказ, проекты, сложные услуги.\n\n"
+        "⚡ <b>Мгновенная</b>\n"
+        "Заявка подтверждается автоматически.\n"
+        "Для: цифровые услуги, консультации без времени."
+    )
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("service_type_"))
+async def choose_service_type(callback: CallbackQuery, state: FSMContext):
+    """Handle service type selection."""
+    service_type = callback.data.replace("service_type_", "")
+    await state.update_data(service_type=service_type)
+    await state.set_state(ServiceManagementStates.entering_name)
+    
+    type_emoji = {"scheduled": "⏰", "on_demand": "📝", "instant": "⚡"}
+    type_names = {"scheduled": "По расписанию", "on_demand": "По заявке", "instant": "Мгновенная"}
+    
+    await callback.message.edit_text(
+        f"➕ <b>Добавление услуги</b>\n"
+        f"Тип: {type_emoji.get(service_type, '')} {type_names.get(service_type, '')}\n\n"
+        "Шаг 2/5: Введите название услуги:\n"
+        "Например: Стрижка женская"
+    )
+    await callback.answer()
+
+
+@router.message(ServiceManagementStates.entering_name)
+async def receive_service_name(message: Message, state: FSMContext):
+    """Receive service name."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    name = message.text.strip()
+    
+    if len(name) < 2:
+        await message.answer("❌ Название должно быть не менее 2 символов. Попробуйте еще раз:")
+        return
+    
+    await state.update_data(service_name=name)
+    await state.set_state(ServiceManagementStates.entering_description)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📖 Шпаргалка по HTML", callback_data="html_help")],
+        [InlineKeyboardButton(text="⏭️ Пропустить", callback_data="skip_service_description")],
+    ])
+    
+    await message.answer(
+        f"✅ Название: <b>{name}</b>\n\n"
+        "Шаг 3/6: Введите описание услуги\n\n"
+        "💡 <b>Можно использовать HTML разметку:</b>\n"
+        "• <code>&lt;b&gt;жирный&lt;/b&gt;</code> - <b>жирный</b>\n"
+        "• <code>&lt;i&gt;курсив&lt;/i&gt;</code> - <i>курсив</i>\n"
+        "• <code>&lt;code&gt;код&lt;/code&gt;</code> - <code>код</code>\n"
+        "• Эмодзи: ✅ 🎨 ✨ 💡 📋\n\n"
+        "Нажмите на кнопку ниже для полной шпаргалки 👇",
+        reply_markup=keyboard
+    )
+
+
+# HTML Help callback
+@router.callback_query(F.data == "html_help")
+async def show_html_help(callback: CallbackQuery):
+    """Show HTML formatting help."""
+    await callback.message.answer(get_html_help_text())
+    await callback.answer()
+
+
+# Skip description callback
+@router.callback_query(F.data == "skip_service_description")
+async def skip_service_description(callback: CallbackQuery, state: FSMContext):
+    """Skip service description."""
+    data = await state.get_data()
+    service_type = data.get('service_type', 'scheduled')
+    
+    await state.update_data(service_description=None)
+    
+    if service_type == 'scheduled':
+        await state.set_state(ServiceManagementStates.entering_duration)
+        await callback.message.answer(
+            "⏭️ Описание пропущено\n\n"
+            "Шаг 4/6: Введите длительность в минутах:\n"
+        "Например: 60"
+    )
+    elif service_type == 'on_demand':
+        await state.set_state(ServiceManagementStates.choosing_time_format)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📅 В днях", callback_data="time_format_days")],
+            [InlineKeyboardButton(text="🕐 В часах:минутах", callback_data="time_format_hours")],
+        ])
+        await callback.message.answer(
+            "⏭️ Описание пропущено\n\n"
+            "Шаг 4/6: Выберите формат времени выполнения:",
+            reply_markup=keyboard
+        )
+    else:  # instant
+        await state.set_state(ServiceManagementStates.entering_price)
+        await callback.message.answer(
+            "⏭️ Описание пропущено\n\n"
+            "Шаг 4/6: Введите цену в рублях:\n"
+            "Например: 1500"
+        )
+    
+    await callback.answer()
+
+
+# Receive description
+@router.message(ServiceManagementStates.entering_description)
+async def receive_service_description(message: Message, state: FSMContext):
+    """Receive service description."""
+    # Check if it's a menu button - if yes, cancel FSM and let menu handler process it
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    description = message.text.strip()
+    
+    if len(description) > 2000:
+        await message.answer("❌ Описание слишком длинное (макс. 2000 символов). Попробуйте сократить:")
+        return
+    
+    await state.update_data(service_description=description)
+    
+    # Get service type to determine next step
+    data = await state.get_data()
+    service_type = data.get('service_type', 'scheduled')
+    
+    if service_type == 'scheduled':
+        await state.set_state(ServiceManagementStates.entering_duration)
+        await message.answer(
+            "✅ Описание сохранено\n\n"
+            "Шаг 4/6: Введите длительность в минутах:\n"
+            "Например: 60"
+        )
+    elif service_type == 'on_demand':
+        await state.set_state(ServiceManagementStates.choosing_time_format)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📅 В днях", callback_data="time_format_days")],
+            [InlineKeyboardButton(text="🕐 В часах:минутах", callback_data="time_format_hours")],
+        ])
+        await message.answer(
+            "✅ Описание сохранено\n\n"
+            "Шаг 4/6: Выберите формат времени выполнения:",
+            reply_markup=keyboard
+        )
+    else:  # instant
+        await state.set_state(ServiceManagementStates.entering_price)
+        await message.answer(
+            "✅ Описание сохранено\n\n"
+            "Шаг 4/6: Введите цену в рублях:\n"
+            "Например: 1500"
+        )
+
+
+# Time format selection for on-demand services
+@router.callback_query(F.data.startswith("time_format_"))
+async def choose_time_format(callback: CallbackQuery, state: FSMContext):
+    """Choose time format for on-demand service."""
+    format_type = callback.data.replace("time_format_", "")  # "days" or "hours"
+    
+    await state.update_data(time_format=format_type)
+    await state.set_state(ServiceManagementStates.entering_delivery_days)
+    
+    if format_type == "days":
+        await callback.message.answer(
+            "Шаг 5/6: За сколько дней выполняется услуга?\n"
+            "Введите число:\n"
+            "Например: 3 (выполнится через 3 дня)"
+        )
+    else:  # hours
+        await callback.message.answer(
+            "Шаг 5/6: За сколько времени выполняется услуга?\n"
+            "Введите в формате ЧЧ:ММ:\n"
+            "Примеры:\n"
+            "• 02:00 (2 часа)\n"
+            "• 01:30 (1 час 30 минут)\n"
+            "• 00:45 (45 минут)"
+        )
+    
+    await callback.answer()
+
+
+@router.message(ServiceManagementStates.entering_duration)
+async def receive_service_duration(message: Message, state: FSMContext):
+    """Receive service duration (for scheduled services)."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    try:
+        duration = int(message.text.strip())
+        if duration < 5 or duration > 480:
+            await message.answer("❌ Длительность должна быть от 5 до 480 минут. Попробуйте еще раз:")
+            return
+    except ValueError:
+        await message.answer("❌ Введите число (длительность в минутах):")
+        return
+    
+    await state.update_data(service_duration=duration)
+    await state.set_state(ServiceManagementStates.entering_price)
+    
+    await message.answer(
+        f"✅ Длительность: {duration} минут\n\n"
+        "Шаг 5/6: Введите цену в рублях:\n"
+        "Например: 1500"
+    )
+
+
+@router.message(ServiceManagementStates.entering_delivery_days)
+async def receive_service_delivery_days(message: Message, state: FSMContext):
+    """Receive delivery time for on-demand services (days or HH:MM)."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    data = await state.get_data()
+    time_format = data.get('time_format', 'days')
+    
+    text = message.text.strip()
+    delivery_minutes = 0
+    delivery_text = ""
+    
+    if time_format == 'days':
+        # Parse days
+        try:
+            days = int(text)
+            if days < 0 or days > 365:
+                await message.answer("❌ Срок должен быть от 0 до 365 дней. Попробуйте еще раз:")
+                return
+            delivery_minutes = days * 24 * 60  # Convert to minutes
+            delivery_text = f"{days} дней" if days > 0 else "срок не определен"
+        except ValueError:
+            await message.answer("❌ Введите число (количество дней):")
+            return
+    else:  # hours format
+        # Parse HH:MM
+        if ':' not in text:
+            await message.answer(
+                "❌ Неверный формат! Введите время в формате ЧЧ:ММ\n"
+                "Например: 02:00 или 01:30"
+            )
+            return
+        
+        try:
+            parts = text.split(':')
+            if len(parts) != 2:
+                raise ValueError
+            
+            hours = int(parts[0])
+            minutes = int(parts[1])
+            
+            if hours < 0 or hours > 720 or minutes < 0 or minutes >= 60:
+                await message.answer(
+                    "❌ Некорректное время! Часы: 0-720, минуты: 0-59\n"
+                    "Попробуйте еще раз:"
+                )
+                return
+            
+            delivery_minutes = hours * 60 + minutes
+            
+            if hours > 0 and minutes > 0:
+                delivery_text = f"{hours} ч {minutes} мин"
+            elif hours > 0:
+                delivery_text = f"{hours} ч"
+            else:
+                delivery_text = f"{minutes} мин"
+                
+        except ValueError:
+            await message.answer(
+                "❌ Неверный формат! Введите время в формате ЧЧ:ММ\n"
+                "Например: 02:00 или 01:30"
+            )
+            return
+    
+    await state.update_data(service_delivery_days=delivery_minutes)
+    await state.set_state(ServiceManagementStates.entering_price)
+    
+    await message.answer(
+        f"✅ Срок выполнения: {delivery_text}\n\n"
+        "Шаг 5/6: Введите цену в рублях:\n"
+        "Например: 1500"
+    )
+
+
+@router.message(ServiceManagementStates.entering_price)
+async def receive_service_price(message: Message, state: FSMContext, session: AsyncSession):
+    """Receive service price and save."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    try:
+        price = float(message.text.strip().replace(',', '.'))
+        if price < 0 or price > 1000000:
+            await message.answer("❌ Цена должна быть от 0 до 1000000. Попробуйте еще раз:")
+            return
+    except ValueError:
+        await message.answer("❌ Введите число (цена в рублях):")
+        return
+    
+    data = await state.get_data()
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, message.from_user.id, state)
+    
+    # Get service type
+    service_type = data.get('service_type', 'scheduled')
+    type_enum = ServiceType.SCHEDULED if service_type == 'scheduled' else (
+        ServiceType.ON_DEMAND if service_type == 'on_demand' else ServiceType.INSTANT
+    )
+    
+    # Create service with appropriate fields based on type
+    service_data = {
+        'business_id': business.id,
+        'name': data['service_name'],
+        'description': data.get('service_description'),  # HTML description
+        'service_type': type_enum,
+        'price': price,
+        'is_active': True
+    }
+    
+    # Add duration only for scheduled services
+    if service_type == 'scheduled':
+        service_data['duration'] = data.get('service_duration')
+    
+    # Add delivery_days only for on-demand services
+    if service_type == 'on_demand':
+        service_data['delivery_days'] = data.get('service_delivery_days')
+    
+    service = Service(**service_data)
+    session.add(service)
+    await session.commit()
+    
+    await state.clear()
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить еще", callback_data="add_service")],
+        [InlineKeyboardButton(text="📋 К списку услуг", callback_data="manage_services")],
+    ])
+    
+    # Build confirmation message based on service type
+    type_icons = {'scheduled': '⏰', 'on_demand': '📝', 'instant': '⚡'}
+    type_names = {'scheduled': 'По расписанию', 'on_demand': 'По заявке', 'instant': 'Мгновенная'}
+    
+    confirmation_text = (
+        f"✅ <b>Услуга добавлена!</b>\n\n"
+        f"<b>Название:</b> {service.name}\n"
+        f"<b>Тип:</b> {type_icons.get(service_type, '')} {type_names.get(service_type, '')}\n"
+    )
+    
+    if service_type == 'scheduled' and service.duration:
+        confirmation_text += f"<b>Длительность:</b> {service.duration} мин\n"
+    elif service_type == 'on_demand' and service.delivery_days is not None:
+        if service.delivery_days > 0:
+            confirmation_text += f"<b>Срок выполнения:</b> {service.delivery_days} дней\n"
+        else:
+            confirmation_text += f"<b>Срок выполнения:</b> не определен\n"
+    
+    confirmation_text += f"<b>Цена:</b> {service.price}₽"
+    
+    await message.answer(confirmation_text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data.startswith("edit_service_"))
+async def edit_service_menu(callback: CallbackQuery, session: AsyncSession):
+    """Show service edit menu."""
+    service_id = int(callback.data.replace("edit_service_", ""))
+    
+    # Get service
+    result = await session.execute(
+        select(Service).where(Service.id == service_id)
+    )
+    service = result.scalar_one_or_none()
+    
+    if not service:
+        await callback.answer("❌ Услуга не найдена", show_alert=True)
+        return
+    
+    active_text = "✅ Активна" if service.is_active else "❌ Неактивна"
+    service_type_text = {
+        ServiceType.SCHEDULED: "По расписанию",
+        ServiceType.ON_DEMAND: "По требованию",
+        ServiceType.INSTANT: "Мгновенная"
+    }.get(service.service_type, "Неизвестно")
+    
+    text = f"📋 <b>{service.name}</b>\n\n"
+    text += f"<b>Тип:</b> {service_type_text}\n"
+    
+    if service.description:
+        text += f"<b>Описание:</b> {service.description}\n\n"
+    
+    if service.service_type == ServiceType.SCHEDULED and service.duration:
+        text += f"<b>Длительность:</b> {service.duration} мин\n"
+    elif service.service_type == ServiceType.ON_DEMAND and service.delivery_days:
+        text += f"<b>Срок выполнения:</b> {format_delivery_time(service.delivery_days)}\n"
+    
+    text += f"<b>Цена:</b> {service.price}₽\n"
+    text += f"<b>Статус:</b> {active_text}"
+    
+    toggle_text = "❌ Деактивировать" if service.is_active else "✅ Активировать"
+    
+    keyboard_buttons = [
+        [InlineKeyboardButton(text="✏️ Изменить название", callback_data=f"edit_svc_name_{service_id}")],
+        [InlineKeyboardButton(text="📝 Изменить описание", callback_data=f"edit_svc_desc_{service_id}")],
+    ]
+    
+    # Add time field based on service type
+    if service.service_type == ServiceType.SCHEDULED:
+        keyboard_buttons.append([InlineKeyboardButton(text="⏱ Изменить длительность", callback_data=f"edit_svc_duration_{service_id}")])
+    elif service.service_type == ServiceType.ON_DEMAND:
+        keyboard_buttons.append([InlineKeyboardButton(text="📅 Изменить срок выполнения", callback_data=f"edit_svc_delivery_{service_id}")])
+    
+    keyboard_buttons.extend([
+        [InlineKeyboardButton(text="💰 Изменить цену", callback_data=f"edit_svc_price_{service_id}")],
+        [InlineKeyboardButton(text=toggle_text, callback_data=f"toggle_service_{service_id}")],
+        [InlineKeyboardButton(text="🗑 Удалить услугу", callback_data=f"delete_service_{service_id}")],
+        [InlineKeyboardButton(text="🔙 К списку услуг", callback_data="manage_services")],
+    ])
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("toggle_service_"))
+async def toggle_service(callback: CallbackQuery, session: AsyncSession):
+    """Toggle service active status."""
+    service_id = int(callback.data.replace("toggle_service_", ""))
+    
+    result = await session.execute(
+        select(Service).where(Service.id == service_id)
+    )
+    service = result.scalar_one_or_none()
+    
+    if not service:
+        await callback.answer("❌ Услуга не найдена", show_alert=True)
+        return
+    
+    service.is_active = not service.is_active
+    await session.commit()
+    
+    status = "активирована" if service.is_active else "деактивирована"
+    await callback.answer(f"✅ Услуга {status}")
+    
+    # Refresh menu
+    await edit_service_menu(callback, session)
+
+
+@router.callback_query(F.data.startswith("delete_service_"))
+async def delete_service_confirm(callback: CallbackQuery):
+    """Confirm service deletion."""
+    service_id = callback.data.replace("delete_service_", "")
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"confirm_delete_service_{service_id}"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data=f"edit_service_{service_id}")
+        ],
+    ])
+    
+    await callback.message.edit_text(
+        "⚠️ <b>Удалить услугу?</b>\n\n"
+        "Это действие нельзя отменить.\n"
+        "Все связанные записи останутся, но услуга будет удалена.",
+        reply_markup=keyboard
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("confirm_delete_service_"))
+async def delete_service(callback: CallbackQuery, session: AsyncSession):
+    """Delete service."""
+    service_id = int(callback.data.replace("confirm_delete_service_", ""))
+    
+    result = await session.execute(
+        select(Service).where(Service.id == service_id)
+    )
+    service = result.scalar_one_or_none()
+    
+    if not service:
+        await callback.answer("❌ Услуга не найдена", show_alert=True)
+        return
+    
+    await session.delete(service)
+    await session.commit()
+    
+    await callback.answer("✅ Услуга удалена")
+    
+    # Return to services list
+    await manage_services(callback, session)
+
+
+# ============= SERVICE EDITING =============
+
+@router.callback_query(F.data.startswith("edit_svc_name_"))
+async def start_edit_service_name(callback: CallbackQuery, state: FSMContext):
+    """Start editing service name."""
+    service_id = int(callback.data.replace("edit_svc_name_", ""))
+    
+    await state.update_data(editing_service_id=service_id)
+    await state.set_state(ServiceManagementStates.editing_name)
+    
+    await callback.message.answer(
+        "✏️ <b>Изменение названия услуги</b>\n\n"
+        "Введите новое название:"
+    )
+    await callback.answer()
+
+
+@router.message(ServiceManagementStates.editing_name)
+async def receive_edited_name(message: Message, state: FSMContext, session: AsyncSession):
+    """Receive edited service name."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    name = message.text.strip()
+    
+    if len(name) < 2:
+        await message.answer("❌ Название должно быть не менее 2 символов. Попробуйте еще раз:")
+        return
+    
+    data = await state.get_data()
+    service_id = data['editing_service_id']
+    
+    result = await session.execute(select(Service).where(Service.id == service_id))
+    service = result.scalar_one_or_none()
+    
+    if not service:
+        await message.answer("❌ Услуга не найдена")
+        await state.clear()
+        return
+    
+    service.name = name
+    await session.commit()
+    await state.clear()
+    
+    await message.answer(f"✅ Название обновлено: <b>{name}</b>")
+
+
+@router.callback_query(F.data.startswith("edit_svc_desc_"))
+async def start_edit_service_description(callback: CallbackQuery, state: FSMContext):
+    """Start editing service description."""
+    service_id = int(callback.data.replace("edit_svc_desc_", ""))
+    
+    await state.update_data(editing_service_id=service_id)
+    await state.set_state(ServiceManagementStates.editing_description)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📖 Шпаргалка по HTML", callback_data="html_help")],
+        [InlineKeyboardButton(text="🗑 Удалить описание", callback_data=f"remove_desc_{service_id}")],
+    ])
+    
+    await callback.message.answer(
+        "📝 <b>Изменение описания услуги</b>\n\n"
+        "Введите новое описание (можно использовать HTML разметку):",
+        reply_markup=keyboard
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("remove_desc_"))
+async def remove_service_description(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Remove service description."""
+    service_id = int(callback.data.replace("remove_desc_", ""))
+    
+    result = await session.execute(select(Service).where(Service.id == service_id))
+    service = result.scalar_one_or_none()
+    
+    if service:
+        service.description = None
+        await session.commit()
+        await callback.answer("✅ Описание удалено")
+    
+    await state.clear()
+    await callback.message.answer("✅ Описание удалено")
+
+
+@router.callback_query(F.data.startswith("edit_svc_duration_"))
+async def start_edit_service_duration(callback: CallbackQuery, state: FSMContext):
+    """Start editing service duration."""
+    service_id = int(callback.data.replace("edit_svc_duration_", ""))
+    
+    await state.update_data(editing_service_id=service_id)
+    await state.set_state(ServiceManagementStates.editing_duration)
+    
+    await callback.message.answer(
+        "⏱ <b>Изменение длительности услуги</b>\n\n"
+        "Введите новую длительность в минутах:\n"
+        "Например: 60"
+    )
+    await callback.answer()
+
+
+@router.message(ServiceManagementStates.editing_duration)
+async def receive_edited_duration(message: Message, state: FSMContext, session: AsyncSession):
+    """Receive edited service duration."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    try:
+        duration = int(message.text.strip())
+        if duration < 5 or duration > 480:
+            await message.answer("❌ Длительность должна быть от 5 до 480 минут. Попробуйте еще раз:")
+            return
+    except ValueError:
+        await message.answer("❌ Введите число (длительность в минутах):")
+        return
+    
+    data = await state.get_data()
+    service_id = data['editing_service_id']
+    
+    result = await session.execute(select(Service).where(Service.id == service_id))
+    service = result.scalar_one_or_none()
+    
+    if not service:
+        await message.answer("❌ Услуга не найдена")
+        await state.clear()
+        return
+    
+    service.duration = duration
+    await session.commit()
+    await state.clear()
+    
+    await message.answer(f"✅ Длительность обновлена: <b>{duration} минут</b>")
+
+
+@router.callback_query(F.data.startswith("edit_svc_delivery_"))
+async def start_edit_service_delivery(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Start editing service delivery time."""
+    service_id = int(callback.data.replace("edit_svc_delivery_", ""))
+    
+    await state.update_data(editing_service_id=service_id)
+    await state.set_state(ServiceManagementStates.editing_delivery_time)
+    
+    # Show format selection
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📅 В днях", callback_data="edit_time_format_days")],
+        [InlineKeyboardButton(text="🕐 В часах:минутах", callback_data="edit_time_format_hours")],
+    ])
+    
+    await callback.message.answer(
+        "📅 <b>Изменение срока выполнения</b>\n\n"
+        "Выберите формат времени:",
+        reply_markup=keyboard
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("edit_time_format_"))
+async def choose_edit_time_format(callback: CallbackQuery, state: FSMContext):
+    """Choose time format for editing delivery time."""
+    format_type = callback.data.replace("edit_time_format_", "")
+    
+    await state.update_data(edit_time_format=format_type)
+    
+    if format_type == "days":
+        await callback.message.answer(
+            "Введите количество дней:\n"
+            "Например: 3 (выполнится через 3 дня)"
+        )
+    else:
+        await callback.message.answer(
+            "Введите время в формате ЧЧ:ММ:\n"
+            "Примеры:\n"
+            "• 02:00 (2 часа)\n"
+            "• 01:30 (1 час 30 минут)\n"
+            "• 00:45 (45 минут)"
+        )
+    
+    await callback.answer()
+
+
+@router.message(ServiceManagementStates.editing_delivery_time)
+async def receive_edited_delivery_time(message: Message, state: FSMContext, session: AsyncSession):
+    """Receive edited delivery time."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    data = await state.get_data()
+    time_format = data.get('edit_time_format', 'days')
+    text = message.text.strip()
+    
+    delivery_minutes = 0
+    delivery_text = ""
+    
+    if time_format == 'days':
+        try:
+            days = int(text)
+            if days < 0 or days > 365:
+                await message.answer("❌ Срок должен быть от 0 до 365 дней. Попробуйте еще раз:")
+                return
+            delivery_minutes = days * 24 * 60
+            delivery_text = f"{days} дней" if days > 0 else "срок не определен"
+        except ValueError:
+            await message.answer("❌ Введите число (количество дней):")
+            return
+    else:
+        if ':' not in text:
+            await message.answer("❌ Неверный формат! Введите время в формате ЧЧ:ММ\nНапример: 02:00 или 01:30")
+            return
+        
+        try:
+            parts = text.split(':')
+            if len(parts) != 2:
+                raise ValueError
+            
+            hours = int(parts[0])
+            minutes = int(parts[1])
+            
+            if hours < 0 or hours > 720 or minutes < 0 or minutes >= 60:
+                await message.answer("❌ Некорректное время! Часы: 0-720, минуты: 0-59\nПопробуйте еще раз:")
+                return
+            
+            delivery_minutes = hours * 60 + minutes
+            
+            if hours > 0 and minutes > 0:
+                delivery_text = f"{hours} ч {minutes} мин"
+            elif hours > 0:
+                delivery_text = f"{hours} ч"
+            else:
+                delivery_text = f"{minutes} мин"
+        except ValueError:
+            await message.answer("❌ Неверный формат! Введите время в формате ЧЧ:ММ\nНапример: 02:00 или 01:30")
+            return
+    
+    service_id = data['editing_service_id']
+    
+    result = await session.execute(select(Service).where(Service.id == service_id))
+    service = result.scalar_one_or_none()
+    
+    if not service:
+        await message.answer("❌ Услуга не найдена")
+        await state.clear()
+        return
+    
+    service.delivery_days = delivery_minutes
+    await session.commit()
+    await state.clear()
+    
+    await message.answer(f"✅ Срок выполнения обновлен: <b>{delivery_text}</b>")
+
+
+@router.callback_query(F.data.startswith("edit_svc_price_"))
+async def start_edit_service_price(callback: CallbackQuery, state: FSMContext):
+    """Start editing service price."""
+    service_id = int(callback.data.replace("edit_svc_price_", ""))
+    
+    await state.update_data(editing_service_id=service_id)
+    await state.set_state(ServiceManagementStates.editing_price)
+    
+    await callback.message.answer(
+        "💰 <b>Изменение цены услуги</b>\n\n"
+        "Введите новую цену в рублях:\n"
+        "Например: 1500"
+    )
+    await callback.answer()
+
+
+@router.message(ServiceManagementStates.editing_price)
+async def receive_edited_price(message: Message, state: FSMContext, session: AsyncSession):
+    """Receive edited service price."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    try:
+        price = float(message.text.strip().replace(',', '.'))
+        if price < 0 or price > 1000000:
+            await message.answer("❌ Цена должна быть от 0 до 1000000. Попробуйте еще раз:")
+            return
+    except ValueError:
+        await message.answer("❌ Введите число (цена в рублях):")
+        return
+    
+    data = await state.get_data()
+    service_id = data['editing_service_id']
+    
+    result = await session.execute(select(Service).where(Service.id == service_id))
+    service = result.scalar_one_or_none()
+    
+    if not service:
+        await message.answer("❌ Услуга не найдена")
+        await state.clear()
+        return
+    
+    service.price = price
+    await session.commit()
+    await state.clear()
+    
+    await message.answer(f"✅ Цена обновлена: <b>{price}₽</b>")
+
+
+# ============= CLIENTS VIEW =============
+
+@router.callback_query(F.data == "view_clients")
+async def view_clients(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show clients list with statistics."""
+    await state.clear()  # Clear any active FSM state
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get clients with statistics
+    from database.models import EndUser, Appointment, AppointmentStatus
+    from sqlalchemy import func, case
+    
+    # Get total clients count
+    total_clients = await session.scalar(
+        select(func.count(EndUser.id)).where(EndUser.business_id == business.id)
+    )
+    
+    # Get new clients (last 7 days)
+    from datetime import datetime, timedelta
+    week_ago = datetime.utcnow() - timedelta(days=7)
+    new_clients_count = await session.scalar(
+        select(func.count(EndUser.id)).where(
+            EndUser.business_id == business.id,
+            EndUser.created_at >= week_ago
+        )
+    )
+    
+    # Get unviewed clients count
+    unviewed_count = await session.scalar(
+        select(func.count(EndUser.id)).where(
+            EndUser.business_id == business.id,
+            EndUser.last_viewed_by_owner.is_(None)
+        )
+    )
+    
+    # Get clients with appointments count
+    result = await session.execute(
+        select(
+            EndUser,
+            func.count(Appointment.id).label('total_appointments'),
+            func.sum(case((Appointment.status == AppointmentStatus.PENDING, 1), else_=0)).label('pending_appointments')
+        ).outerjoin(Appointment).where(
+            EndUser.business_id == business.id
+        ).group_by(EndUser.id).order_by(
+            EndUser.last_viewed_by_owner.is_(None).desc(),  # Unviewed first
+            EndUser.created_at.desc()
+        ).limit(20)
+    )
+    clients = result.all()
+    
+    text = (
+        f"👥 <b>Клиенты: {business.name}</b>\n\n"
+        f"📊 <b>Статистика:</b>\n"
+        f"• Всего клиентов: {total_clients}\n"
+        f"• Новых за неделю: {new_clients_count}\n"
+        f"• Непросмотренных: {unviewed_count}\n\n"
+    )
+    
+    if not clients:
+        text += "У вас пока нет клиентов.\nОни появятся после первой записи."
+        keyboard = [
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="goto_dashboard")],
+        ]
+    else:
+        text += "<b>Список клиентов:</b>\n"
+        text += "🔵 - новый клиент (не просмотрен)\n"
+        text += "⚪ - просмотренный клиент\n\n"
+        
+        keyboard = []
+        
+        for client, total_apps, pending_apps in clients:
+            # Build full name
+            name_parts = []
+            if client.first_name:
+                name_parts.append(client.first_name)
+            if client.last_name:
+                name_parts.append(client.last_name)
+            name = " ".join(name_parts) if name_parts else (f"@{client.username}" if client.username else f"ID {client.telegram_id}")
+            
+            # Visual indicator
+            if client.last_viewed_by_owner is None:
+                indicator = "🔵"  # Unviewed - blue
+            else:
+                indicator = "⚪"  # Viewed - white
+            
+            # Show pending appointments if any
+            pending_text = f" ⏳{pending_apps}" if pending_apps and pending_apps > 0 else ""
+            
+            keyboard.append([
+                InlineKeyboardButton(
+                    text=f"{indicator} {name} ({total_apps or 0} зап.{pending_text})",
+                    callback_data=f"client_info_{client.id}"
+                )
+            ])
+        
+        keyboard.append([InlineKeyboardButton(text="🔄 Обновить", callback_data="view_clients")])
+        keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="goto_dashboard")])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("client_info_"))
+async def show_client_info(callback: CallbackQuery, session: AsyncSession):
+    """Show detailed client info with services and appointments."""
+    from database.models import EndUser, Appointment, AppointmentStatus, Service
+    from datetime import datetime
+    
+    client_id = int(callback.data.replace("client_info_", ""))
+    
+    result = await session.execute(
+        select(EndUser).where(EndUser.id == client_id)
+    )
+    client = result.scalar_one_or_none()
+    
+    if not client:
+        await callback.answer("❌ Клиент не найден", show_alert=True)
+        return
+    
+    # Mark as viewed
+    client.last_viewed_by_owner = datetime.utcnow()
+    await session.commit()
+    
+    # Get appointments with services
+    result = await session.execute(
+        select(Appointment, Service).join(
+            Service, Appointment.service_id == Service.id
+        ).where(
+            Appointment.end_user_id == client_id
+        ).order_by(Appointment.appointment_date.desc()).limit(10)
+    )
+    appointments_data = result.all()
+    
+    # Build full name
+    name_parts = []
+    if client.first_name:
+        name_parts.append(client.first_name)
+    if client.last_name:
+        name_parts.append(client.last_name)
+    name = " ".join(name_parts) if name_parts else (f"@{client.username}" if client.username else f"ID {client.telegram_id}")
+    
+    text = f"👤 <b>{name}</b>\n\n"
+    
+    # Contact info
+    if client.phone:
+        text += f"📞 {client.phone}\n"
+    if client.username:
+        text += f"👤 @{client.username}\n"
+    
+    # Registration and activity
+    text += f"\n📅 Регистрация: {client.created_at.strftime('%d.%m.%Y')}\n"
+    
+    # Count by status
+    pending = sum(1 for app, _ in appointments_data if app.status == AppointmentStatus.PENDING)
+    confirmed = sum(1 for app, _ in appointments_data if app.status == AppointmentStatus.CONFIRMED)
+    completed = sum(1 for app, _ in appointments_data if app.status == AppointmentStatus.COMPLETED)
+    cancelled = sum(1 for app, _ in appointments_data if app.status == AppointmentStatus.CANCELLED)
+    
+    text += f"\n📊 <b>Статистика записей:</b>\n"
+    text += f"• Всего: {len(appointments_data)}\n"
+    if pending > 0:
+        text += f"• ⏳ Ожидает: {pending}\n"
+    if confirmed > 0:
+        text += f"• ✅ Подтверждено: {confirmed}\n"
+    if completed > 0:
+        text += f"• ✔️ Завершено: {completed}\n"
+    if cancelled > 0:
+        text += f"• ❌ Отменено: {cancelled}\n"
+    
+    # Show appointments with details
+    if appointments_data:
+        text += f"\n📋 <b>Последние записи:</b>\n"
+        for app, service in appointments_data[:5]:
+            status_emoji = {
+                AppointmentStatus.PENDING: "⏳",
+                AppointmentStatus.CONFIRMED: "✅",
+                AppointmentStatus.CANCELLED: "❌",
+                AppointmentStatus.COMPLETED: "✔️"
+            }
+            emoji = status_emoji.get(app.status, "•")
+            date_str = app.appointment_date.strftime('%d.%m.%Y %H:%M')
+            text += f"\n{emoji} <b>{service.name}</b>\n"
+            text += f"   {date_str}"
+            if app.price:
+                text += f" • {app.price}₽"
+            text += "\n"
+    else:
+        text += "\n📋 У клиента пока нет записей."
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📋 Все записи клиента", callback_data=f"client_appointments_{client_id}")],
+        [InlineKeyboardButton(text="🔙 К списку клиентов", callback_data="view_clients")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer("✅ Клиент отмечен как просмотренный")
+
+
+@router.callback_query(F.data.startswith("client_appointments_"))
+async def show_client_appointments(callback: CallbackQuery, session: AsyncSession):
+    """Show all appointments for a specific client."""
+    from database.models import EndUser, Appointment, AppointmentStatus, Service
+    
+    client_id = int(callback.data.replace("client_appointments_", ""))
+    
+    # Get client
+    result = await session.execute(
+        select(EndUser).where(EndUser.id == client_id)
+    )
+    client = result.scalar_one_or_none()
+    
+    if not client:
+        await callback.answer("❌ Клиент не найден", show_alert=True)
+        return
+    
+    # Get all appointments with services
+    result = await session.execute(
+        select(Appointment, Service).join(
+            Service, Appointment.service_id == Service.id
+        ).where(
+            Appointment.end_user_id == client_id
+        ).order_by(Appointment.appointment_date.desc())
+    )
+    appointments_data = result.all()
+    
+    # Build full name
+    name_parts = []
+    if client.first_name:
+        name_parts.append(client.first_name)
+    if client.last_name:
+        name_parts.append(client.last_name)
+    name = " ".join(name_parts) if name_parts else (f"@{client.username}" if client.username else f"ID {client.telegram_id}")
+    
+    text = f"📋 <b>Все записи клиента {name}</b>\n\n"
+    
+    if not appointments_data:
+        text += "У клиента пока нет записей."
+    else:
+        # Group by status
+        by_status = {
+            AppointmentStatus.PENDING: [],
+            AppointmentStatus.CONFIRMED: [],
+            AppointmentStatus.COMPLETED: [],
+            AppointmentStatus.CANCELLED: []
+        }
+        
+        for app, service in appointments_data:
+            by_status[app.status].append((app, service))
+        
+        # Show pending first
+        if by_status[AppointmentStatus.PENDING]:
+            text += "⏳ <b>Ожидают подтверждения:</b>\n"
+            for app, service in by_status[AppointmentStatus.PENDING]:
+                date_str = app.appointment_date.strftime('%d.%m.%Y %H:%M')
+                text += f"• {service.name} - {date_str}"
+                if app.price:
+                    text += f" ({app.price}₽)"
+                text += "\n"
+            text += "\n"
+        
+        # Show confirmed
+        if by_status[AppointmentStatus.CONFIRMED]:
+            text += "✅ <b>Подтверждённые:</b>\n"
+            for app, service in by_status[AppointmentStatus.CONFIRMED]:
+                date_str = app.appointment_date.strftime('%d.%m.%Y %H:%M')
+                text += f"• {service.name} - {date_str}"
+                if app.price:
+                    text += f" ({app.price}₽)"
+                text += "\n"
+            text += "\n"
+        
+        # Show completed
+        if by_status[AppointmentStatus.COMPLETED]:
+            text += "✔️ <b>Завершённые:</b>\n"
+            for app, service in by_status[AppointmentStatus.COMPLETED][:10]:  # Limit to 10
+                date_str = app.appointment_date.strftime('%d.%m.%Y %H:%M')
+                text += f"• {service.name} - {date_str}"
+                if app.price:
+                    text += f" ({app.price}₽)"
+                text += "\n"
+            if len(by_status[AppointmentStatus.COMPLETED]) > 10:
+                text += f"... и еще {len(by_status[AppointmentStatus.COMPLETED]) - 10}\n"
+            text += "\n"
+        
+        # Show cancelled
+        if by_status[AppointmentStatus.CANCELLED]:
+            text += f"❌ <b>Отменённые:</b> {len(by_status[AppointmentStatus.CANCELLED])}\n"
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👤 К карточке клиента", callback_data=f"client_info_{client_id}")],
+        [InlineKeyboardButton(text="🔙 К списку клиентов", callback_data="view_clients")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+# ============= APPOINTMENTS VIEW =============
+
+@router.callback_query(F.data == "view_appointments")
+async def view_appointments(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show appointments list."""
+    await state.clear()  # Clear any active FSM state
+    
+    from database.models import Appointment, EndUser, Service, AppointmentStatus
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get upcoming appointments
+    result = await session.execute(
+        select(Appointment, EndUser, Service).join(
+            EndUser, Appointment.end_user_id == EndUser.id
+        ).join(
+            Service, Appointment.service_id == Service.id
+        ).where(
+            Appointment.business_id == business.id,
+            Appointment.appointment_date >= datetime.utcnow()
+        ).order_by(Appointment.appointment_date).limit(10)
+    )
+    appointments = result.all()
+    
+    text = f"📅 <b>Записи: {business.name}</b>\n\n"
+    
+    if not appointments:
+        text += "Пока нет предстоящих записей."
+        keyboard = [
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="goto_dashboard")],
+        ]
+    else:
+        text += f"Предстоящих записей: {len(appointments)}\n\n"
+        keyboard = []
+        
+        for appointment, client, service in appointments:
+            status_emoji = {
+                AppointmentStatus.PENDING: "⏳",
+                AppointmentStatus.CONFIRMED: "✅",
+                AppointmentStatus.CANCELLED: "❌",
+            }
+            emoji = status_emoji.get(appointment.status, "•")
+            
+            name_parts = []
+            if client.first_name:
+                name_parts.append(client.first_name)
+            if client.last_name:
+                name_parts.append(client.last_name)
+            client_name = " ".join(name_parts) if name_parts else (f"@{client.username}" if client.username else "Клиент")
+            date_str = appointment.appointment_date.strftime('%d.%m %H:%M')
+            
+            keyboard.append([
+                InlineKeyboardButton(
+                    text=f"{emoji} {date_str} | {client_name} | {service.name}",
+                    callback_data=f"appointment_info_{appointment.id}"
+                )
+            ])
+        
+        keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="goto_dashboard")])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("appointment_info_"))
+async def show_appointment_info(callback: CallbackQuery, session: AsyncSession):
+    """Show detailed appointment info."""
+    from database.models import Appointment, EndUser, Service, AppointmentStatus
+    
+    appointment_id = int(callback.data.replace("appointment_info_", ""))
+    
+    result = await session.execute(
+        select(Appointment, EndUser, Service).join(
+            EndUser, Appointment.end_user_id == EndUser.id
+        ).join(
+            Service, Appointment.service_id == Service.id
+        ).where(Appointment.id == appointment_id)
+    )
+    data = result.first()
+    
+    if not data:
+        await callback.answer("❌ Запись не найдена", show_alert=True)
+        return
+    
+    appointment, client, service = data
+    
+    status_text = {
+        AppointmentStatus.PENDING: "⏳ Ожидает подтверждения",
+        AppointmentStatus.CONFIRMED: "✅ Подтверждена",
+        AppointmentStatus.CANCELLED: "❌ Отменена",
+        AppointmentStatus.COMPLETED: "✔️ Завершена"
+    }
+    
+    name_parts = []
+    if client.first_name:
+        name_parts.append(client.first_name)
+    if client.last_name:
+        name_parts.append(client.last_name)
+    client_name = " ".join(name_parts) if name_parts else (f"@{client.username}" if client.username else f"ID {client.telegram_id}")
+    
+    text = (
+        f"📅 <b>Запись #{appointment.id}</b>\n\n"
+        f"<b>Клиент:</b> {client_name}\n"
+    )
+    
+    if client.phone:
+        text += f"<b>Телефон:</b> {client.phone}\n"
+    
+    text += (
+        f"<b>Услуга:</b> {service.name}\n"
+        f"<b>Дата и время:</b> {appointment.appointment_date.strftime('%d.%m.%Y %H:%M')}\n"
+        f"<b>Длительность:</b> {service.duration} мин\n"
+        f"<b>Цена:</b> {service.price}₽\n"
+        f"<b>Статус:</b> {status_text.get(appointment.status, 'Неизвестно')}\n"
+    )
+    
+    if appointment.notes:
+        text += f"\n<b>Примечания:</b>\n{appointment.notes}"
+    
+    keyboard = []
+    
+    if appointment.status == AppointmentStatus.PENDING:
+        keyboard.append([
+            InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"confirm_app_{appointment.id}"),
+            InlineKeyboardButton(text="❌ Отменить", callback_data=f"cancel_app_{appointment.id}")
+        ])
+    elif appointment.status == AppointmentStatus.CONFIRMED:
+        keyboard.append([
+            InlineKeyboardButton(text="✔️ Завершить", callback_data=f"complete_app_{appointment.id}"),
+            InlineKeyboardButton(text="❌ Отменить", callback_data=f"cancel_app_{appointment.id}")
+        ])
+    
+    keyboard.append([InlineKeyboardButton(text="🔙 К списку записей", callback_data="view_appointments")])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("confirm_app_"))
+async def confirm_appointment(callback: CallbackQuery, session: AsyncSession):
+    """Confirm appointment."""
+    from database.models import Appointment, AppointmentStatus
+    
+    appointment_id = int(callback.data.replace("confirm_app_", ""))
+    
+    result = await session.execute(
+        select(Appointment).where(Appointment.id == appointment_id)
+    )
+    appointment = result.scalar_one_or_none()
+    
+    if not appointment:
+        await callback.answer("❌ Запись не найдена", show_alert=True)
+        return
+    
+    appointment.status = AppointmentStatus.CONFIRMED
+    await session.commit()
+    
+    await callback.answer("✅ Запись подтверждена")
+    
+    # Refresh appointment info
+    await show_appointment_info(callback, session)
+
+
+@router.callback_query(F.data.startswith("cancel_app_"))
+async def cancel_appointment(callback: CallbackQuery, session: AsyncSession):
+    """Cancel appointment."""
+    from database.models import Appointment, AppointmentStatus
+    
+    appointment_id = int(callback.data.replace("cancel_app_", ""))
+    
+    result = await session.execute(
+        select(Appointment).where(Appointment.id == appointment_id)
+    )
+    appointment = result.scalar_one_or_none()
+    
+    if not appointment:
+        await callback.answer("❌ Запись не найдена", show_alert=True)
+        return
+    
+    appointment.status = AppointmentStatus.CANCELLED
+    await session.commit()
+    
+    await callback.answer("✅ Запись отменена")
+    
+    # Refresh appointment info
+    await show_appointment_info(callback, session)
+
+
+@router.callback_query(F.data.startswith("complete_app_"))
+async def complete_appointment(callback: CallbackQuery, session: AsyncSession):
+    """Complete appointment."""
+    from database.models import Appointment, AppointmentStatus
+    
+    appointment_id = int(callback.data.replace("complete_app_", ""))
+    
+    result = await session.execute(
+        select(Appointment).where(Appointment.id == appointment_id)
+    )
+    appointment = result.scalar_one_or_none()
+    
+    if not appointment:
+        await callback.answer("❌ Запись не найдена", show_alert=True)
+        return
+    
+    appointment.status = AppointmentStatus.COMPLETED
+    await session.commit()
+    
+    await callback.answer("✅ Запись завершена")
+    
+    # Refresh appointment info
+    await show_appointment_info(callback, session)
+
+
+# ============= BUSINESS SETTINGS =============
+
+@router.callback_query(F.data == "business_settings")
+async def business_settings(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show business settings."""
+    await state.clear()  # Clear any active FSM state
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Check if user is admin
+    from config import settings
+    is_admin_user = callback.from_user.id in settings.ADMIN_IDS
+    
+    # Russify category
+    category_names = {
+        "blank": "Без шаблона",
+        "beauty": "💇 Салон красоты",
+        "fitness": "🏋️ Фитнес-клуб",
+        "other": "Другое"
+    }
+    category_display = category_names.get(business.category, business.category or "Не указана")
+    
+    # Status with emoji
+    status_display = "✔️ Активен" if business.status.value == "active" else "❌ Неактивен"
+    
+    # Count images
+    images_count = len(business.images.get('photo_ids', [])) if business.images else 0
+    
+    text = (
+        f"⚙️ <b>Настройки: {business.name}</b>\n\n"
+        f"<b>Название:</b> {business.name}\n"
+    )
+    
+    # Show slug only for admins
+    if is_admin_user:
+        text += f"<b>Slug (админ):</b> {business.slug}\n"
+    
+    if business.description:
+        text += f"<b>Описание:</b> {business.description[:100]}{'...' if len(business.description) > 100 else ''}\n"
+    
+    if business.phone:
+        text += f"<b>Телефон:</b> {business.phone}\n"
+    
+    text += f"\n<b>Категория:</b> {category_display}\n"
+    text += f"<b>Статус:</b> {status_display}\n"
+    text += f"<b>Фотографий:</b> {images_count}/4\n"
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Изменить название", callback_data="edit_business_name")],
+        [InlineKeyboardButton(text="📄 Изменить описание", callback_data="edit_business_description")],
+        [InlineKeyboardButton(text="📞 Изменить телефон", callback_data="edit_business_phone")],
+        [InlineKeyboardButton(text="📸 Управление фотографиями", callback_data="manage_business_photos")],
+        [InlineKeyboardButton(text="🗑 Удалить бизнес", callback_data="delete_business_menu")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="goto_dashboard")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "manage_business_photos")
+async def manage_business_photos(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show photo management menu."""
+    await state.clear()
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    photos = business.images.get('photo_ids', []) if business.images else []
+    photos_count = len(photos)
+    
+    text = (
+        f"📸 <b>Управление фотографиями</b>\n\n"
+        f"Загружено: {photos_count}/4 фото\n\n"
+    )
+    
+    if photos_count > 0:
+        text += "Текущие фотографии показаны ниже.\nВыберите действие:"
+    else:
+        text += "У вас пока нет фотографий.\nДобавьте фото, чтобы клиенты видели ваш бизнес!"
+    
+    keyboard_buttons = []
+    
+    # Add delete buttons for existing photos
+    if photos_count > 0:
+        for i, photo_id in enumerate(photos, 1):
+            keyboard_buttons.append([
+                InlineKeyboardButton(text=f"🗑 Удалить фото {i}", callback_data=f"delete_photo_{i-1}")
+            ])
+    
+    # Add upload button if less than 4 photos
+    if photos_count < 4:
+        keyboard_buttons.append([
+            InlineKeyboardButton(text="📤 Добавить фото", callback_data="add_business_photos")
+        ])
+    
+    keyboard_buttons.extend([
+        [InlineKeyboardButton(text="🔙 К настройкам", callback_data="business_settings")],
+    ])
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+    
+    # Show current photos if any
+    if photos_count > 0:
+        from aiogram.types import InputMediaPhoto
+        
+        if photos_count == 1:
+            await callback.message.answer_photo(
+                photo=photos[0],
+                caption=text,
+        reply_markup=keyboard
+    )
+        else:
+            media_group = [InputMediaPhoto(media=pid) for pid in photos]
+            await callback.message.answer_media_group(media=media_group)
+            await callback.message.answer(text, reply_markup=keyboard)
+    else:
+        await callback.message.edit_text(text, reply_markup=keyboard)
+    
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("delete_photo_"))
+async def delete_business_photo(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Delete a business photo."""
+    photo_index = int(callback.data.replace("delete_photo_", ""))
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Remove photo
+    if business.images and 'photo_ids' in business.images:
+        photos = business.images['photo_ids']
+        if 0 <= photo_index < len(photos):
+            photos.pop(photo_index)
+            business.images = {'photo_ids': photos} if photos else None
+            await session.commit()
+            
+            await callback.answer("✅ Фото удалено")
+            
+            # Refresh menu
+            await manage_business_photos(callback, session, None)
+        else:
+            await callback.answer("❌ Фото не найдено", show_alert=True)
+    else:
+        await callback.answer("❌ Нет фотографий", show_alert=True)
+
+
+@router.callback_query(F.data == "add_business_photos")
+async def add_business_photos(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Start adding photos to existing business."""
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get current photos
+    current_photos = business.images.get('photo_ids', []) if business.images else []
+    
+    await state.update_data(
+        uploaded_photos=current_photos.copy(),
+        editing_business_photos=True,
+        business_id=business.id
+    )
+    await state.set_state(BusinessCreationStates.uploading_images)
+    
+    remaining = 4 - len(current_photos)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Готово", callback_data="finish_adding_photos")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="business_settings")],
+    ])
+    
+    sent_msg = await callback.message.answer(
+        f"📸 <b>Добавление фотографий</b>\n\n"
+        f"Текущих фото: {len(current_photos)}/4\n"
+        f"Можно добавить еще: {remaining}\n\n"
+        "Отправьте фотографии или нажмите 'Готово'",
+        reply_markup=keyboard
+    )
+    
+    # Save message ID to update keyboard later
+    await state.update_data(photo_step_message_id=sent_msg.message_id)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "finish_adding_photos")
+async def finish_adding_photos(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Finish adding photos and save."""
+    data = await state.get_data()
+    photos = data.get('uploaded_photos', [])
+    business_id = data.get('business_id')
+    
+    if not business_id:
+        await callback.answer("❌ Ошибка", show_alert=True)
+        await state.clear()
+        return
+    
+    # Update business photos
+    result = await session.execute(
+        select(Business).where(Business.id == business_id)
+    )
+    business = result.scalar_one_or_none()
+    
+    if business:
+        business.images = {'photo_ids': photos} if photos else None
+        await session.commit()
+        
+        # Delete the keyboard from the original message
+        photo_step_message_id = data.get('photo_step_message_id')
+        if photo_step_message_id:
+            try:
+                await callback.bot.edit_message_reply_markup(
+                    chat_id=callback.message.chat.id,
+                    message_id=photo_step_message_id,
+                    reply_markup=None
+                )
+            except Exception:
+                pass
+        
+        await callback.message.answer(f"✅ Фотографии обновлены! Всего: {len(photos)}/4")
+        await state.clear()
+        
+        # Return to photo management
+        await manage_business_photos(callback, session, state)
+    else:
+        await callback.answer("❌ Бизнес не найден", show_alert=True)
+        await state.clear()
+
+
+@router.callback_query(F.data == "edit_business_name")
+async def edit_business_name_start(callback: CallbackQuery, state: FSMContext):
+    """Start editing business name."""
+    await state.set_state(BusinessManagementStates.editing_info)
+    await state.update_data(editing_field="name")
+    
+    await callback.message.edit_text(
+        "📝 <b>Изменение названия</b>\n\n"
+        "Введите новое название вашего бизнеса:"
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "edit_business_description")
+async def edit_business_description_start(callback: CallbackQuery, state: FSMContext):
+    """Start editing business description."""
+    await state.set_state(BusinessManagementStates.editing_info)
+    await state.update_data(editing_field="description")
+    
+    await callback.message.edit_text(
+        "📄 <b>Изменение описания</b>\n\n"
+        "Введите новое описание вашего бизнеса:"
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "edit_business_phone")
+async def edit_business_phone_start(callback: CallbackQuery, state: FSMContext):
+    """Start editing business phone."""
+    await state.set_state(BusinessManagementStates.editing_info)
+    await state.update_data(editing_field="phone")
+    
+    await callback.message.edit_text(
+        "📞 <b>Изменение телефона</b>\n\n"
+        "Введите новый контактный телефон:"
+    )
+    await callback.answer()
+
+
+@router.message(BusinessManagementStates.editing_info)
+async def save_business_info(message: Message, state: FSMContext, session: AsyncSession):
+    """Save edited business info."""
+    # Check if it's a menu button
+    if message.text and message.text in MENU_BUTTON_TEXTS:
+        await state.clear()
+        return
+    
+    data = await state.get_data()
+    field = data.get('editing_field')
+    new_value = message.text.strip()
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, message.from_user.id, state)
+    
+    # Update field
+    if field == "name":
+        business.name = new_value
+        field_name = "Название"
+    elif field == "description":
+        business.description = new_value
+        field_name = "Описание"
+    elif field == "phone":
+        business.phone = new_value
+        field_name = "Телефон"
+    else:
+        await message.answer("❌ Ошибка: неизвестное поле")
+        await state.clear()
+        return
+    
+    await session.commit()
+    await state.clear()
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⚙️ К настройкам", callback_data="business_settings")],
+    ])
+    
+    await message.answer(
+        f"✅ <b>{field_name} обновлен!</b>\n\n"
+        f"Новое значение: {new_value}",
+        reply_markup=keyboard
+    )
+
+
+# ============= MAIN MENU HANDLERS =============
+
+@router.message(F.text == "📊 Статистика")
+async def show_statistics(message: Message, session: AsyncSession, state: FSMContext):
+    """Show business statistics."""
+    await state.clear()  # Clear any active FSM state
+    
+    from database.models import Appointment, EndUser, Service, Order, AppointmentStatus
+    from sqlalchemy import func
+    from datetime import timedelta
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, message.from_user.id, state)
+    
+    if not owner:
+        await message.answer(
+            "❌ <b>Вы не зарегистрированы</b>\n\n"
+            "Для начала работы отправьте команду /start для регистрации.",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    if not business:
+        await message.answer(
+            "❌ <b>У вас еще нет бизнеса</b>\n\n"
+            "Создайте свой первый бизнес, чтобы начать принимать записи клиентов!",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    # Get statistics
+    services_count = await session.scalar(
+        select(func.count(Service.id)).where(Service.business_id == business.id, Service.is_active == True)
+    )
+    
+    clients_count = await session.scalar(
+        select(func.count(EndUser.id)).where(EndUser.business_id == business.id)
+    )
+    
+    total_appointments = await session.scalar(
+        select(func.count(Appointment.id)).where(Appointment.business_id == business.id)
+    )
+    
+    completed_appointments = await session.scalar(
+        select(func.count(Appointment.id)).where(
+            Appointment.business_id == business.id,
+            Appointment.status == AppointmentStatus.COMPLETED
+        )
+    )
+    
+    # This month
+    month_start = datetime.utcnow().replace(day=1, hour=0, minute=0, second=0)
+    month_appointments = await session.scalar(
+        select(func.count(Appointment.id)).where(
+            Appointment.business_id == business.id,
+            Appointment.created_at >= month_start
+        )
+    )
+    
+    # Revenue (completed appointments only)
+    result = await session.execute(
+        select(func.sum(Service.price)).select_from(Appointment).join(
+            Service, Appointment.service_id == Service.id
+        ).where(
+            Appointment.business_id == business.id,
+            Appointment.status == AppointmentStatus.COMPLETED
+        )
+    )
+    total_revenue = result.scalar() or 0
+    
+    text = (
+        f"📊 <b>Статистика: {business.name}</b>\n\n"
+        f"📋 <b>Услуги:</b> {services_count}\n"
+        f"👥 <b>Клиенты:</b> {clients_count}\n"
+        f"📅 <b>Всего записей:</b> {total_appointments}\n"
+        f"✅ <b>Завершено:</b> {completed_appointments}\n"
+        f"📆 <b>За этот месяц:</b> {month_appointments}\n\n"
+        f"💰 <b>Общий доход:</b> {total_revenue:.2f}₽\n"
+    )
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📅 Подробная аналитика", callback_data="detailed_analytics")],
+        [InlineKeyboardButton(text="📊 Записи по статусам", callback_data="analytics_appointments")],
+        [InlineKeyboardButton(text="💰 Анализ доходов", callback_data="analytics_revenue")],
+    ])
+    
+    await message.answer(text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data == "detailed_analytics")
+async def show_detailed_analytics(callback: CallbackQuery, session: AsyncSession):
+    """Show detailed analytics menu."""
+    # Get owner and business
+    result = await session.execute(
+        select(BusinessOwner).where(BusinessOwner.telegram_id == callback.from_user.id)
+    )
+    owner = result.scalar_one_or_none()
+    
+    if not owner:
+        await callback.answer("❌ Ошибка доступа", show_alert=True)
+        return
+    
+    result = await session.execute(
+        select(Business).where(Business.owner_id == owner.id, Business.is_active == True)
+    )
+    business = result.scalar_one_or_none()
+    
+    if not business:
+        await callback.answer("❌ Бизнес не найден", show_alert=True)
+        return
+    
+    text = (
+        f"📊 <b>Детальная аналитика: {business.name}</b>\n\n"
+        "Выберите раздел для просмотра:"
+    )
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📅 Записи по датам", callback_data="analytics_by_date")],
+        [InlineKeyboardButton(text="👥 Активность клиентов", callback_data="analytics_clients")],
+        [InlineKeyboardButton(text="📋 Популярные услуги", callback_data="analytics_services")],
+        [InlineKeyboardButton(text="💰 Доходы по периодам", callback_data="analytics_revenue_detailed")],
+        [InlineKeyboardButton(text="📊 Все записи", callback_data="analytics_all_appointments")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_stats")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "analytics_appointments")
+async def analytics_appointments_by_status(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show appointments grouped by status."""
+    from database.models import Appointment, EndUser, Service, AppointmentStatus
+    from sqlalchemy import func
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get counts by status
+    result = await session.execute(
+        select(
+            Appointment.status,
+            func.count(Appointment.id).label('count')
+        ).where(
+            Appointment.business_id == business.id
+        ).group_by(Appointment.status)
+    )
+    status_counts = {row[0]: row[1] for row in result.all()}
+    
+    status_names = {
+        AppointmentStatus.PENDING: "⏳ Ожидают подтверждения",
+        AppointmentStatus.CONFIRMED: "✅ Подтверждены",
+        AppointmentStatus.CANCELLED: "❌ Отменены",
+        AppointmentStatus.COMPLETED: "✔️ Завершены"
+    }
+    
+    text = f"📊 <b>Записи по статусам: {business.name}</b>\n\n"
+    
+    for status, name in status_names.items():
+        count = status_counts.get(status, 0)
+        text += f"{name}: <b>{count}</b>\n"
+    
+    text += "\n<b>Выберите статус для просмотра записей:</b>"
+    
+    keyboard = []
+    for status, name in status_names.items():
+        count = status_counts.get(status, 0)
+        if count > 0:
+            keyboard.append([
+                InlineKeyboardButton(
+                    text=f"{name} ({count})",
+                    callback_data=f"view_status_{status.value}"
+                )
+            ])
+    
+    keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_stats")])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("view_status_"))
+async def view_appointments_by_status(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """View appointments by specific status."""
+    from database.models import Appointment, EndUser, Service, AppointmentStatus
+    
+    status_value = callback.data.replace("view_status_", "")
+    status = AppointmentStatus(status_value)
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get appointments with this status
+    result = await session.execute(
+        select(Appointment, EndUser, Service).join(
+            EndUser, Appointment.end_user_id == EndUser.id
+        ).join(
+            Service, Appointment.service_id == Service.id
+        ).where(
+            Appointment.business_id == business.id,
+            Appointment.status == status
+        ).order_by(Appointment.appointment_date.desc()).limit(20)
+    )
+    appointments = result.all()
+    
+    status_emoji = {
+        AppointmentStatus.PENDING: "⏳",
+        AppointmentStatus.CONFIRMED: "✅",
+        AppointmentStatus.CANCELLED: "❌",
+        AppointmentStatus.COMPLETED: "✔️"
+    }
+    
+    status_names = {
+        AppointmentStatus.PENDING: "Ожидают подтверждения",
+        AppointmentStatus.CONFIRMED: "Подтверждены",
+        AppointmentStatus.CANCELLED: "Отменены",
+        AppointmentStatus.COMPLETED: "Завершены"
+    }
+    
+    text = f"{status_emoji[status]} <b>{status_names[status]}</b>\n\n"
+    
+    if not appointments:
+        text += "Записей с этим статусом пока нет."
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="analytics_appointments")],
+        ])
+    else:
+        text += f"Всего записей: {len(appointments)}\n\n"
+        
+        for appointment, client, service in appointments[:10]:
+            client_name = client.full_name or f"@{client.username}" or f"ID{client.telegram_id}"
+            date_str = appointment.appointment_date.strftime('%d.%m.%Y %H:%M')
+            text += (
+                f"📅 <b>{date_str}</b>\n"
+                f"👤 {client_name}\n"
+                f"📋 {service.name} ({service.price}₽)\n"
+            )
+            if appointment.notes:
+                text += f"💬 {appointment.notes[:50]}...\n"
+            text += "\n"
+        
+        if len(appointments) > 10:
+            text += f"\n... и еще {len(appointments) - 10} записей"
+        
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 К статусам", callback_data="analytics_appointments")],
+            [InlineKeyboardButton(text="📊 Главная статистика", callback_data="back_to_stats")],
+        ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "analytics_by_date")
+async def analytics_by_date(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show appointments grouped by date."""
+    from database.models import Appointment, EndUser, Service
+    from sqlalchemy import func, cast, Date
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get upcoming appointments grouped by date
+    result = await session.execute(
+        select(
+            cast(Appointment.appointment_date, Date).label('date'),
+            func.count(Appointment.id).label('count')
+        ).where(
+            Appointment.business_id == business.id,
+            Appointment.appointment_date >= datetime.utcnow(),
+            Appointment.status.in_([AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED])
+        ).group_by(cast(Appointment.appointment_date, Date)).order_by(
+            cast(Appointment.appointment_date, Date)
+        ).limit(14)
+    )
+    dates = result.all()
+    
+    text = f"📅 <b>Записи по датам: {business.name}</b>\n\n"
+    
+    if not dates:
+        text += "Нет предстоящих записей."
+        keyboard = [
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="detailed_analytics")],
+        ]
+    else:
+        text += "<b>Предстоящие записи:</b>\n\n"
+        
+        keyboard = []
+        for date, count in dates:
+            date_str = date.strftime('%d.%m.%Y (%A)')
+            # Translate day name to Russian
+            day_names = {
+                'Monday': 'Пн', 'Tuesday': 'Вт', 'Wednesday': 'Ср',
+                'Thursday': 'Чт', 'Friday': 'Пт', 'Saturday': 'Сб', 'Sunday': 'Вс'
+            }
+            for en, ru in day_names.items():
+                date_str = date_str.replace(en, ru)
+            
+            text += f"📆 {date_str}: <b>{count}</b> записей\n"
+            
+            keyboard.append([
+                InlineKeyboardButton(
+                    text=f"{date.strftime('%d.%m')} - {count} записей",
+                    callback_data=f"view_date_{date.strftime('%Y-%m-%d')}"
+                )
+            ])
+        
+        keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="detailed_analytics")])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("view_date_"))
+async def view_appointments_by_date(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """View appointments for specific date."""
+    from database.models import Appointment, EndUser, Service, AppointmentStatus
+    from datetime import datetime as dt
+    
+    date_str = callback.data.replace("view_date_", "")
+    target_date = dt.strptime(date_str, '%Y-%m-%d').date()
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get appointments for this date
+    result = await session.execute(
+        select(Appointment, EndUser, Service).join(
+            EndUser, Appointment.end_user_id == EndUser.id
+        ).join(
+            Service, Appointment.service_id == Service.id
+        ).where(
+            Appointment.business_id == business.id,
+            func.date(Appointment.appointment_date) == target_date
+        ).order_by(Appointment.appointment_date)
+    )
+    appointments = result.all()
+    
+    text = f"📅 <b>Записи на {target_date.strftime('%d.%m.%Y')}</b>\n\n"
+    
+    if not appointments:
+        text += "На эту дату записей нет."
+    else:
+        text += f"Всего записей: {len(appointments)}\n\n"
+        
+        for appointment, client, service in appointments:
+            status_emoji = {
+                AppointmentStatus.PENDING: "⏳",
+                AppointmentStatus.CONFIRMED: "✅",
+                AppointmentStatus.CANCELLED: "❌",
+                AppointmentStatus.COMPLETED: "✔️"
+            }
+            
+            name_parts = []
+            if client.first_name:
+                name_parts.append(client.first_name)
+            if client.last_name:
+                name_parts.append(client.last_name)
+            client_name = " ".join(name_parts) if name_parts else (f"@{client.username}" if client.username else "Клиент")
+            time_str = appointment.appointment_date.strftime('%H:%M')
+            
+            text += (
+                f"{status_emoji.get(appointment.status, '•')} <b>{time_str}</b> - {client_name}\n"
+                f"   📋 {service.name} ({service.duration} мин, {service.price}₽)\n"
+            )
+            if client.phone:
+                text += f"   📞 {client.phone}\n"
+            text += "\n"
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 К календарю", callback_data="analytics_by_date")],
+        [InlineKeyboardButton(text="📊 Главная статистика", callback_data="back_to_stats")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "analytics_clients")
+async def analytics_active_clients(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show client activity analytics."""
+    from database.models import EndUser, Appointment
+    from sqlalchemy import func
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get top clients by appointments
+    result = await session.execute(
+        select(
+            EndUser,
+            func.count(Appointment.id).label('total_appointments'),
+            func.sum(Service.price).label('total_spent')
+        ).join(
+            Appointment, EndUser.id == Appointment.end_user_id
+        ).join(
+            Service, Appointment.service_id == Service.id
+        ).where(
+            EndUser.business_id == business.id,
+            Appointment.status == AppointmentStatus.COMPLETED
+        ).group_by(EndUser.id).order_by(
+            func.count(Appointment.id).desc()
+        ).limit(15)
+    )
+    top_clients = result.all()
+    
+    text = f"👥 <b>Активность клиентов: {business.name}</b>\n\n"
+    
+    if not top_clients:
+        text += "Пока нет завершенных записей."
+    else:
+        text += f"<b>Топ-{len(top_clients)} клиентов:</b>\n\n"
+        
+        for idx, (client, app_count, total_spent) in enumerate(top_clients, 1):
+            name_parts = []
+            if client.first_name:
+                name_parts.append(client.first_name)
+            if client.last_name:
+                name_parts.append(client.last_name)
+            name = " ".join(name_parts) if name_parts else (f"@{client.username}" if client.username else f"ID{client.telegram_id}")
+            medal = "🥇" if idx == 1 else "🥈" if idx == 2 else "🥉" if idx == 3 else f"{idx}."
+            
+            text += (
+                f"{medal} <b>{name}</b>\n"
+                f"   📅 Визитов: {app_count} | 💰 Потрачено: {total_spent or 0:.0f}₽\n\n"
+            )
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="detailed_analytics")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "analytics_services")
+async def analytics_popular_services(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show popular services analytics."""
+    from database.models import Service, Appointment
+    from sqlalchemy import func
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Get services with booking stats
+    result = await session.execute(
+        select(
+            Service,
+            func.count(Appointment.id).label('bookings'),
+            func.sum(Service.price).label('revenue')
+        ).outerjoin(
+            Appointment, Service.id == Appointment.service_id
+        ).where(
+            Service.business_id == business.id
+        ).group_by(Service.id).order_by(
+            func.count(Appointment.id).desc()
+        )
+    )
+    services_stats = result.all()
+    
+    text = f"📋 <b>Популярные услуги: {business.name}</b>\n\n"
+    
+    if not services_stats:
+        text += "Нет услуг."
+    else:
+        for idx, (service, bookings, revenue) in enumerate(services_stats, 1):
+            emoji = "⭐️" if idx == 1 else "🔸"
+            active = "✅" if service.is_active else "❌"
+            
+            text += (
+                f"{emoji} <b>{service.name}</b> {active}\n"
+                f"   💰 {service.price}₽ | ⏱ {service.duration} мин\n"
+                f"   📊 Записей: {bookings} | Доход: {revenue or 0:.0f}₽\n\n"
+            )
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="detailed_analytics")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "analytics_revenue_detailed")
+async def analytics_revenue_detailed(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show detailed revenue analytics."""
+    from database.models import Appointment, Service
+    from sqlalchemy import func
+    from datetime import timedelta
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    # Revenue by period
+    now = datetime.utcnow()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = today_start - timedelta(days=now.weekday())
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    
+    # Today
+    result = await session.execute(
+        select(func.sum(Service.price), func.count(Appointment.id)).select_from(
+            Appointment
+        ).join(Service).where(
+            Appointment.business_id == business.id,
+            Appointment.status == AppointmentStatus.COMPLETED,
+            Appointment.appointment_date >= today_start
+        )
+    )
+    today_revenue, today_count = result.first()
+    
+    # This week
+    result = await session.execute(
+        select(func.sum(Service.price), func.count(Appointment.id)).select_from(
+            Appointment
+        ).join(Service).where(
+            Appointment.business_id == business.id,
+            Appointment.status == AppointmentStatus.COMPLETED,
+            Appointment.appointment_date >= week_start
+        )
+    )
+    week_revenue, week_count = result.first()
+    
+    # This month
+    result = await session.execute(
+        select(func.sum(Service.price), func.count(Appointment.id)).select_from(
+            Appointment
+        ).join(Service).where(
+            Appointment.business_id == business.id,
+            Appointment.status == AppointmentStatus.COMPLETED,
+            Appointment.appointment_date >= month_start
+        )
+    )
+    month_revenue, month_count = result.first()
+    
+    # All time
+    result = await session.execute(
+        select(func.sum(Service.price), func.count(Appointment.id)).select_from(
+            Appointment
+        ).join(Service).where(
+            Appointment.business_id == business.id,
+            Appointment.status == AppointmentStatus.COMPLETED
+        )
+    )
+    total_revenue, total_count = result.first()
+    
+    text = (
+        f"💰 <b>Анализ доходов: {business.name}</b>\n\n"
+        f"📅 <b>Сегодня:</b>\n"
+        f"   Выручка: {today_revenue or 0:.2f}₽\n"
+        f"   Записей: {today_count or 0}\n\n"
+        f"📆 <b>За неделю:</b>\n"
+        f"   Выручка: {week_revenue or 0:.2f}₽\n"
+        f"   Записей: {week_count or 0}\n\n"
+        f"📊 <b>За месяц:</b>\n"
+        f"   Выручка: {month_revenue or 0:.2f}₽\n"
+        f"   Записей: {month_count or 0}\n\n"
+        f"🎯 <b>Всего:</b>\n"
+        f"   Выручка: {total_revenue or 0:.2f}₽\n"
+        f"   Записей: {total_count or 0}"
+    )
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="detailed_analytics")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "back_to_stats")
+async def back_to_statistics(callback: CallbackQuery, session: AsyncSession):
+    """Return to main statistics."""
+    # Reuse the main statistics function but as callback
+    message_obj = callback.message
+    message_obj.from_user = callback.from_user
+    await show_statistics(message_obj, session)
+
+
+@router.message(F.text == "📋 Услуги")
+async def show_services_menu(message: Message, session: AsyncSession, state: FSMContext):
+    """Show services menu (shortcut)."""
+    await state.clear()  # Clear any active FSM state
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, message.from_user.id, state)
+    
+    if not owner:
+        await message.answer(
+            "❌ <b>Вы не зарегистрированы</b>\n\n"
+            "Для начала работы отправьте команду /start для регистрации.",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    if not business:
+        await message.answer(
+            "❌ <b>У вас еще нет бизнеса</b>\n\n"
+            "Создайте свой первый бизнес, чтобы начать принимать записи клиентов!",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    # Get services
+    result = await session.execute(
+        select(Service).where(Service.business_id == business.id).order_by(Service.sort_order)
+    )
+    services = result.scalars().all()
+    
+    text = f"📋 <b>Услуги: {business.name}</b>\n\n"
+    
+    keyboard = []
+    for service in services:
+        active = "✅" if service.is_active else "❌"
+        keyboard.append([
+            InlineKeyboardButton(
+                text=f"{active} {service.name} - {service.price}₽",
+                callback_data=f"edit_service_{service.id}"
+            )
+        ])
+    
+    keyboard.append([InlineKeyboardButton(text="➕ Добавить услугу", callback_data="add_service")])
+    
+    if not services:
+        text += "У вас пока нет услуг.\nДобавьте первую услугу!"
+    
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+
+
+@router.message(F.text == "🛒 Товары")
+async def show_products_menu(message: Message, session: AsyncSession, state: FSMContext):
+    """Show products menu (coming soon)."""
+    await state.clear()  # Clear any active FSM state
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, message.from_user.id, state)
+    
+    if not owner:
+        await message.answer(
+            "❌ <b>Вы не зарегистрированы</b>\n\n"
+            "Для начала работы отправьте команду /start для регистрации.",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    if not business:
+        await message.answer(
+            "❌ <b>У вас еще нет бизнеса</b>\n\n"
+            "Создайте свой первый бизнес, чтобы начать принимать записи клиентов!",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    # Get subscription to check if products are available
+    result = await session.execute(
+        select(Subscription).where(Subscription.business_id == business.id)
+    )
+    subscription = result.scalar_one_or_none()
+    
+    if subscription and subscription.plan in [SubscriptionPlan.PREMIUM]:
+        text = (
+            f"🛒 <b>Товары: {business.name}</b>\n\n"
+            "Функция интернет-магазина в разработке.\n"
+            "Скоро вы сможете добавлять и продавать товары!"
+        )
+    else:
+        text = (
+            "🛒 <b>Интернет-магазин</b>\n\n"
+            "Для доступа к интернет-магазину необходим тариф PREMIUM.\n\n"
+            "💎 PREMIUM включает:\n"
+            "• Неограниченное количество товаров\n"
+            "• Прием платежей онлайн\n"
+            "• Управление заказами\n"
+            "• Автоматические уведомления"
+        )
+        
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬆️ Улучшить тариф", callback_data="upgrade_subscription")],
+        ])
+        await message.answer(text, reply_markup=keyboard)
+        return
+    
+    await message.answer(text)
+
+
+@router.message(F.text == "👥 Клиенты")
+async def show_clients_menu(message: Message, session: AsyncSession, state: FSMContext):
+    """Show clients menu (shortcut)."""
+    await state.clear()  # Clear any active FSM state
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, message.from_user.id, state)
+    
+    if not owner:
+        await message.answer(
+            "❌ <b>Вы не зарегистрированы</b>\n\n"
+            "Для начала работы отправьте команду /start для регистрации.",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    if not business:
+        await message.answer(
+            "❌ <b>У вас еще нет бизнеса</b>\n\n"
+            "Создайте свой первый бизнес, чтобы начать принимать записи клиентов!",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    # Get clients
+    from database.models import EndUser, Appointment
+    from sqlalchemy import func
+    
+    result = await session.execute(
+        select(
+            EndUser,
+            func.count(Appointment.id).label('appointments_count')
+        ).outerjoin(Appointment).where(
+            EndUser.business_id == business.id
+        ).group_by(EndUser.id).order_by(EndUser.created_at.desc()).limit(20)
+    )
+    clients = result.all()
+    
+    text = f"👥 <b>Клиенты: {business.name}</b>\n\n"
+    
+    if not clients:
+        text += "У вас пока нет клиентов.\nОни появятся после первой записи."
+        await message.answer(text)
+        return
+    
+    text += f"Всего клиентов: {len(clients)}\n\n"
+    keyboard = []
+    
+    for client, app_count in clients[:10]:
+        name = client.full_name or f"@{client.username}" or f"ID {client.telegram_id}"
+        keyboard.append([
+            InlineKeyboardButton(
+                text=f"👤 {name} ({app_count} записей)",
+                callback_data=f"client_info_{client.id}"
+            )
+        ])
+    
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+
+
+@router.message(F.text == "💳 Подписка")
+async def show_subscription_menu(message: Message, session: AsyncSession, state: FSMContext):
+    """Show subscription info."""
+    await state.clear()  # Clear any active FSM state
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, message.from_user.id, state)
+    
+    if not owner:
+        await message.answer(
+            "❌ <b>Вы не зарегистрированы</b>\n\n"
+            "Для начала работы отправьте команду /start для регистрации.",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    if not business:
+        await message.answer(
+            "❌ <b>У вас еще нет бизнеса</b>\n\n"
+            "Создайте свой первый бизнес, чтобы начать принимать записи клиентов!",
+            reply_markup=get_create_business_keyboard()
+        )
+        return
+    
+    # Get subscription
+    result = await session.execute(
+        select(Subscription).where(Subscription.business_id == business.id)
+    )
+    subscription = result.scalar_one_or_none()
+    
+    if not subscription:
+        await message.answer("❌ Подписка не найдена")
+        return
+    
+    status_emoji = {
+        SubscriptionStatus.TRIAL: "🎁",
+        SubscriptionStatus.ACTIVE: "✅",
+        SubscriptionStatus.EXPIRED: "⛔️",
+        SubscriptionStatus.CANCELLED: "❌",
+    }
+    
+    text = (
+        f"💳 <b>Подписка: {business.name}</b>\n\n"
+        f"<b>Тариф:</b> {subscription.plan.value}\n"
+        f"<b>Статус:</b> {status_emoji.get(subscription.status, '•')} {subscription.status.value}\n"
+        f"<b>Стоимость:</b> {subscription.amount}₽/мес\n"
+    )
+    
+    if subscription.trial_end:
+        text += f"<b>Пробный период до:</b> {subscription.trial_end.strftime('%d.%m.%Y')}\n"
+    
+    if subscription.current_period_end:
+        text += f"<b>Оплачен до:</b> {subscription.current_period_end.strftime('%d.%m.%Y')}\n"
+    
+    text += "\n<b>Доступные тарифы:</b>\n\n"
+    text += (
+        "🆓 <b>FREE</b>\n"
+        "• 3 услуги\n"
+        "• 20 записей/месяц\n\n"
+        "⭐️ <b>BASIC (999₽/мес)</b>\n"
+        "• 20 услуг\n"
+        "• Неограниченные записи\n"
+        "• Аналитика\n\n"
+        "💎 <b>PREMIUM (1999₽/мес)</b>\n"
+        "• Все из BASIC\n"
+        "• Интернет-магазин\n"
+        "• CRM + AI\n"
+        "• До 10 бизнесов\n"
+    )
+    
+    keyboard = []
+    
+    if subscription.plan != SubscriptionPlan.PREMIUM:
+        keyboard.append([InlineKeyboardButton(text="⬆️ Улучшить тариф", callback_data="upgrade_subscription")])
+    
+    if subscription.plan != SubscriptionPlan.FREE:
+        keyboard.append([InlineKeyboardButton(text="💳 Оплатить", callback_data="pay_subscription")])
+    
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+
+
+@router.callback_query(F.data == "upgrade_subscription")
+async def upgrade_subscription_menu(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Show upgrade subscription menu."""
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    result = await session.execute(
+        select(Subscription).where(Subscription.business_id == business.id)
+    )
+    subscription = result.scalar_one()
+    
+    text = (
+        "⬆️ <b>Улучшить тариф</b>\n\n"
+        f"<b>Текущий тариф:</b> {subscription.plan.value}\n\n"
+        "Выберите новый тариф:"
+    )
+    
+    keyboard = []
+    
+    if subscription.plan == SubscriptionPlan.FREE:
+        keyboard.append([InlineKeyboardButton(text="⭐️ BASIC - 999₽/мес", callback_data="upgrade_to_BASIC")])
+        keyboard.append([InlineKeyboardButton(text="💎 PREMIUM - 1999₽/мес", callback_data="upgrade_to_PREMIUM")])
+    elif subscription.plan == SubscriptionPlan.BASIC:
+        keyboard.append([InlineKeyboardButton(text="💎 PREMIUM - 1999₽/мес", callback_data="upgrade_to_PREMIUM")])
+    
+    keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="show_subscription")])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("upgrade_to_"))
+async def upgrade_subscription(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Upgrade subscription (demo - no real payment)."""
+    new_plan_name = callback.data.replace("upgrade_to_", "")
+    
+    # Get owner and business
+    owner, business = await get_current_business(session, callback.from_user.id, state)
+    
+    result = await session.execute(
+        select(Subscription).where(Subscription.business_id == business.id)
+    )
+    subscription = result.scalar_one()
+    
+    # Update subscription (in real app - process payment first)
+    subscription.plan = SubscriptionPlan[new_plan_name]
+    subscription.amount = 999.0 if new_plan_name == "BASIC" else 1999.0
+    subscription.status = SubscriptionStatus.ACTIVE
+    subscription.current_period_end = datetime.utcnow() + timedelta(days=30)
+    
+    await session.commit()
+    
+    await callback.message.edit_text(
+        f"✅ <b>Тариф успешно обновлен!</b>\n\n"
+        f"Новый тариф: {new_plan_name}\n"
+        f"Стоимость: {subscription.amount}₽/мес\n\n"
+        "⚠️ Примечание: В демо-версии платеж не требуется."
+    )
+    await callback.answer("✅ Тариф обновлен!")
+
+
+@router.callback_query(F.data == "share_link")
+async def share_business_link(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Generate shareable message with business link and quick action buttons."""
+    from database.models import Service
+    from sqlalchemy import func
+    
+    # Get owner and business
+    result = await session.execute(
+        select(BusinessOwner).where(BusinessOwner.telegram_id == callback.from_user.id)
+    )
+    owner = result.scalar_one()
+    
+    # Try to get business from state first
+    data = await state.get_data()
+    current_business_id = data.get('current_business_id')
+    
+    if current_business_id:
+        result = await session.execute(
+            select(Business).where(
+                Business.id == current_business_id,
+                Business.owner_id == owner.id,
+                Business.is_active == True
+            )
+        )
+        business = result.scalar_one_or_none()
+    else:
+        business = None
+    
+    # If no business from state, get the most recently created active business
+    if not business:
+        result = await session.execute(
+            select(Business).where(
+                Business.owner_id == owner.id,
+                Business.is_active == True
+            ).order_by(Business.created_at.desc())
+        )
+        business = result.scalars().first()
+    
+    # Check if business has services or products
+    services_count = await session.scalar(
+        select(func.count(Service.id)).where(
+            Service.business_id == business.id,
+            Service.is_active == True
+        )
+    )
+    
+    # Note: Assuming products table exists (for future implementation)
+    # For now, we'll just check services
+    has_services = services_count > 0
+    has_products = False  # Placeholder for future products feature
+    
+    bot_username = (await callback.message.bot.me()).username
+    https_link = f"https://t.me/{bot_username}?start=biz_{business.slug}"
+    
+    # Create shareable message
+    share_text = (
+        f"📱 <b>{business.name}</b>\n\n"
+    )
+    
+    if business.description:
+        share_text += f"{business.description}\n\n"
+    
+    share_text += (
+        "🔗 Записаться на услуги:\n"
+        f"{https_link}\n\n"
+        "✨ Быстрая и удобная запись онлайн!"
+    )
+    
+    if business.phone:
+        share_text += f"\n📞 Телефон: {business.phone}"
+    
+    # Create inline keyboard with quick actions
+    keyboard_buttons = []
+    
+    if has_services:
+        keyboard_buttons.append([
+            InlineKeyboardButton(text="📅 Записаться на услугу", url=https_link)
+        ])
+    
+    if has_products:
+        keyboard_buttons.append([
+            InlineKeyboardButton(text="🛒 Посмотреть товары", url=https_link)
+        ])
+    
+    # If no specific buttons, add general button
+    if not keyboard_buttons:
+        keyboard_buttons.append([
+            InlineKeyboardButton(text="🔗 Открыть", url=https_link)
+        ])
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+    
+    # Send as a new message that can be forwarded
+    sent_message = await callback.message.bot.send_message(
+        callback.from_user.id,
+        share_text,
+        reply_markup=keyboard
+    )
+    
+    info_text = (
+        "✅ <b>Сообщение для клиентов создано!</b>\n\n"
+        "Вы можете:\n"
+        "• Переслать это сообщение клиентам\n"
+        "• Скопировать ссылку и отправить в любой мессенджер\n"
+        "• Разместить ссылку в соцсетях\n\n"
+    )
+    
+    if has_services or has_products:
+        info_text += "🎯 <b>Кнопки для быстрого доступа:</b>\n"
+        if has_services:
+            info_text += "• Клиенты смогут сразу перейти к записи на услуги\n"
+        if has_products:
+            info_text += "• Клиенты смогут сразу перейти к товарам\n"
+        info_text += "\n"
+    
+    info_text += "💡 <b>Совет:</b> При клике на ссылку с телефона автоматически откроется приложение Telegram!"
+    
+    await callback.message.answer(info_text)
+    
+    await callback.answer()
+
+
+@router.callback_query(F.data == "my_businesses")
+async def show_my_businesses(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Show all user's businesses."""
+    # Get owner
+    result = await session.execute(
+        select(BusinessOwner).where(BusinessOwner.telegram_id == callback.from_user.id)
+    )
+    owner = result.scalar_one()
+    
+    # Get all businesses
+    result = await session.execute(
+        select(Business, Subscription).outerjoin(
+            Subscription, Business.id == Subscription.business_id
+        ).where(
+            Business.owner_id == owner.id,
+            Business.is_active == True
+        ).order_by(Business.created_at.desc())
+    )
+    businesses_data = result.all()
+    
+    # Get current business
+    data = await state.get_data()
+    current_business_id = data.get('current_business_id')
+    
+    text = (
+        "📋 <b>Мои бизнесы</b>\n\n"
+        f"Всего бизнесов: {len(businesses_data)}\n\n"
+    )
+    
+    keyboard = []
+    for business, subscription in businesses_data:
+        current_marker = "▶️ " if business.id == current_business_id else ""
+        plan_emoji = {
+            SubscriptionPlan.FREE: "🆓",
+            SubscriptionPlan.BASIC: "⭐️",
+            SubscriptionPlan.PREMIUM: "💎"
+        }
+        plan = plan_emoji.get(subscription.plan if subscription else SubscriptionPlan.FREE, "")
+        
+        text += f"{current_marker}<b>{business.name}</b> {plan}\n"
+        
+        keyboard.append([
+            InlineKeyboardButton(
+                text=f"{current_marker}{business.name}",
+                callback_data=f"select_business_{business.id}"
+            )
+        ])
+    
+    # Check if can create more
+    max_businesses = 10 if (businesses_data and businesses_data[0][1] and businesses_data[0][1].plan == SubscriptionPlan.PREMIUM) else 1
+    
+    if len(businesses_data) < max_businesses:
+        keyboard.append([InlineKeyboardButton(text="➕ Создать новый бизнес", callback_data="create_business")])
+    
+    keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="goto_dashboard")])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("select_business_"))
+async def select_business(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Select and switch to a business."""
+    business_id = int(callback.data.replace("select_business_", ""))
+    
+    # Verify business belongs to user
+    result = await session.execute(
+        select(Business, BusinessOwner).join(
+            BusinessOwner, Business.owner_id == BusinessOwner.id
+        ).where(
+            Business.id == business_id,
+            BusinessOwner.telegram_id == callback.from_user.id
+        )
+    )
+    business_data = result.first()
+    
+    if not business_data:
+        await callback.answer("❌ Бизнес не найден", show_alert=True)
+        return
+    
+    # Set as current business
+    await state.update_data(current_business_id=business_id)
+    
+    await callback.answer(f"✅ Переключено на: {business_data[0].name}")
+    
+    # Show business dashboard
+    await show_business_dashboard(callback, state, session)
+
+
+@router.callback_query(F.data == "switch_business")
+async def switch_business_menu(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Quick switch between businesses."""
+    await show_my_businesses(callback, state, session)
+
+
+@router.callback_query(F.data == "delete_business_menu")
+async def delete_business_menu(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Show business deletion menu."""
+    # Get current business
+    data = await state.get_data()
+    current_business_id = data.get('current_business_id')
+    
+    if not current_business_id:
+        await callback.answer("❌ Бизнес не выбран", show_alert=True)
+        return
+    
+    result = await session.execute(
+        select(Business).where(Business.id == current_business_id)
+    )
+    business = result.scalar_one_or_none()
+    
+    if not business:
+        await callback.answer("❌ Бизнес не найден", show_alert=True)
+        return
+    
+    text = (
+        f"⚠️ <b>Удалить бизнес?</b>\n\n"
+        f"<b>Бизнес:</b> {business.name}\n\n"
+        "❗️ Это действие необратимо!\n"
+        "Все данные будут удалены:\n"
+        "• Услуги\n"
+        "• Записи клиентов\n"
+        "• Информация о клиентах\n"
+        "• История и статистика\n\n"
+        "Вы уверены?"
+    )
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"confirm_delete_business_{business.id}"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data="business_settings")
+        ]
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("confirm_delete_business_"))
+async def confirm_delete_business(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Confirm and delete business."""
+    business_id = int(callback.data.replace("confirm_delete_business_", ""))
+    
+    # Verify ownership
+    result = await session.execute(
+        select(Business, BusinessOwner).join(
+            BusinessOwner, Business.owner_id == BusinessOwner.id
+        ).where(
+            Business.id == business_id,
+            BusinessOwner.telegram_id == callback.from_user.id
+        )
+    )
+    business_data = result.first()
+    
+    if not business_data:
+        await callback.answer("❌ Бизнес не найден", show_alert=True)
+        return
+    
+    business = business_data[0]
+    business_name = business.name
+    
+    # Soft delete (mark as inactive)
+    business.is_active = False
+    business.status = BusinessStatus.DELETED
+    await session.commit()
+    
+    # Clear from state
+    data = await state.get_data()
+    if data.get('current_business_id') == business_id:
+        await state.update_data(current_business_id=None)
+    
+    # Check if user has other businesses
+    result = await session.execute(
+        select(Business).where(
+            Business.owner_id == business_data[1].id,
+            Business.is_active == True
+        )
+    )
+    remaining_businesses = result.scalars().all()
+    
+    if remaining_businesses:
+        # Switch to first remaining business
+        await state.update_data(current_business_id=remaining_businesses[0].id)
+        
+        await callback.message.edit_text(
+            f"✅ <b>Бизнес '{business_name}' удален</b>\n\n"
+            f"Переключено на: {remaining_businesses[0].name}"
+        )
+        
+        await callback.answer("Бизнес удален")
+        
+        # Show dashboard of remaining business
+        import asyncio
+        await asyncio.sleep(2)
+        await show_business_dashboard(callback, state, session)
+    else:
+        # No more businesses
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Создать новый бизнес", callback_data="create_business")],
+        ])
+        
+        await callback.message.edit_text(
+            f"✅ <b>Бизнес '{business_name}' удален</b>\n\n"
+            "У вас больше нет активных бизнесов.\n"
+            "Создайте новый бизнес, чтобы продолжить.",
+            reply_markup=keyboard
+        )
+        
+        await callback.answer("Бизнес удален")
+
+
+@router.message(F.text == "❓ Помощь")
+async def show_help(message: Message, state: FSMContext):
+    """Show help information."""
+    await state.clear()  # Clear any active FSM state
+    
+    text = (
+        "❓ <b>Помощь</b>\n\n"
+        "<b>Как использовать бота:</b>\n\n"
+        "1️⃣ <b>Создание бизнеса</b>\n"
+        "Используйте /start для создания вашего бизнеса. Выберите шаблон и заполните информацию.\n\n"
+        "2️⃣ <b>Управление услугами</b>\n"
+        "📋 Услуги → Добавляйте, редактируйте или удаляйте услуги.\n\n"
+        "3️⃣ <b>Ссылка для клиентов</b>\n"
+        "🏢 Мой бизнес → 📤 Поделиться ссылкой.\n\n"
+        "4️⃣ <b>Управление записями</b>\n"
+        "📅 Записи → Просматривайте и управляйте записями клиентов.\n\n"
+        "5️⃣ <b>Клиенты</b>\n"
+        "👥 Клиенты → Просматривайте информацию о клиентах.\n\n"
+        "6️⃣ <b>Несколько бизнесов (PREMIUM)</b>\n"
+        "💎 На тарифе PREMIUM можно создать до 10 бизнесов.\n"
+        "📋 Мои бизнесы → Управление всеми бизнесами.\n\n"
+        "7️⃣ <b>Подписка</b>\n"
+        "💳 Подписка → Управляйте тарифным планом.\n\n"
+        "<b>Поддержка:</b>\n"
+        "Если у вас есть вопросы, напишите нам: @support\n"
+    )
+    
+    await message.answer(text)
